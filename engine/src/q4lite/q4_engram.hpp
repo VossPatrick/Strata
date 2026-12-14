@@ -64,6 +64,7 @@ public:
     // Key folding of A B C D and of a schema subset (identical to engram_math.py).
     static uint64_t fold_key4(int32_t a, int32_t b, int32_t c, int32_t d);
     static uint64_t schema_key(const int32_t* vals, int n);
+    static uint64_t schema_key_v2(const int32_t* vals, int n);  // ORBXENG4: order-sensitive chain
     static uint64_t splitmix64(uint64_t x);
 
     // Look up a folded key in the first-wins open-addressed table.
@@ -94,6 +95,7 @@ private:
     std::vector<Slot> table_;
     // ORBXENG2: 11 top-1 schema banks + raw linear fusion coefficients
     int version_ = 1;
+    bool key_v2_ = false;  // ORBXENG4 banks use the order-sensitive schema_key_v2
     int n_features_ = 0;
     int n_schemas_ = 0;
     std::vector<std::vector<Entry>> schemas_;

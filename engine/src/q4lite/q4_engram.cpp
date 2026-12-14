@@ -134,10 +134,32 @@ uint64_t EngramExtension::schema_key(const int32_t* vals, int n) {
     return splitmix64(acc ^ (static_cast<uint64_t>(n) * kGolden));
 }
 
+// ORBXENG4 / Phase 4: order-sensitive key chain.  The historical ORBXENG3 formula
+// XORs per-position splitmix terms and reuses the four multipliers at i and i+4;
+// because kMul[0] == kGolden and XOR commutes, positions can exchange terms
+// systematically (e.g. (10,100,200,300,20) and (24,100,200,300,6) collide).
+// Here every position has a distinct odd multiplier and terms are chained
+// sequentially through splitmix64; verified identical to engram_math.schema_key_v2.
+uint64_t EngramExtension::schema_key_v2(const int32_t* vals, int n) {
+    static const uint64_t kPosMul[8] = {
+        0x23bf392fe8e09f41ull, 0xe31ea437fba23ad3ull, 0xe28b372da70e9933ull, 0xc55a367e72bbe43full,
+        0xa7765d1751f79ce3ull, 0x99341b6e58665119ull, 0x1d165ded95d2e05bull, 0xb04dc9588a9826edull,
+    };
+    const uint64_t kV2Seed = 0x4f42535856320001ull;
+    uint64_t acc = splitmix64(kV2Seed ^ (static_cast<uint64_t>(n) * kGolden));
+    for (int i = 0; i < n; ++i) {
+        const uint64_t term = static_cast<uint64_t>(static_cast<int64_t>(vals[i]) + 1) * kPosMul[i] + kFoldSeed +
+                              static_cast<uint64_t>(i + 1) * kGolden;
+        acc = splitmix64((acc ^ term) + kPosMul[(i + 3) % 8] + static_cast<uint64_t>(i) * kGolden);
+    }
+    return splitmix64(acc ^ (static_cast<uint64_t>(n) * kGolden));
+}
+
 bool EngramExtension::load(const std::string& path, const std::string& mode_override,
                            float embed_alpha_override, float logit_alpha_override, std::string& err) {
     loaded_ = false;
     version_ = 1;
+    key_v2_ = false;
     table_.clear();
     schemas_.clear();
     coef_.clear();
@@ -149,18 +171,19 @@ bool EngramExtension::load(const std::string& path, const std::string& mode_over
     if (!f) { err = "engram bank: cannot open " + path; return false; }
     char magic[8];
     if (!read_exact(f, magic, 8)) { std::fclose(f); err = "engram bank: short magic in " + path; return false; }
+    const bool is4 = std::memcmp(magic, "ORBXENG4", 8) == 0;
     const bool is3 = std::memcmp(magic, "ORBXENG3", 8) == 0;
     const bool is2 = std::memcmp(magic, "ORBXENG2", 8) == 0;
     const bool is1 = std::memcmp(magic, "ORBXENG1", 8) == 0;
-    if (!is1 && !is2 && !is3) { std::fclose(f); err = "engram bank: bad magic in " + path; return false; }
-    const bool v2 = is2 || is3;
+    if (!is1 && !is2 && !is3 && !is4) { std::fclose(f); err = "engram bank: bad magic in " + path; return false; }
+    const bool v2 = is2 || is3 || is4;
     uint32_t version = 0, mode = 0;
     float ea = 0, la = 0;
     if (v2) {
         uint32_t n_features = 0, n_schemas = 0;
         bool ok = read_u32(f, version) && read_u32(f, mode) && read_f32(f, ea) && read_f32(f, la) &&
                   read_u32(f, n_features) && read_f32(f, c0_);
-        const uint32_t want_ver = is3 ? 3u : 2u;
+        const uint32_t want_ver = is4 ? 4u : (is3 ? 3u : 2u);
         if (!ok || version != want_ver || (n_features != 65 && n_features != 81)) {
             std::fclose(f); err = "engram bank v2/v3: bad header or unsupported feature count"; return false;
         }
@@ -192,7 +215,8 @@ bool EngramExtension::load(const std::string& path, const std::string& mode_over
             schema_entries_ += n;
         }
         std::fclose(f);
-        version_ = is3 ? 3 : 2;
+        version_ = is4 ? 4 : (is3 ? 3 : 2);
+        key_v2_ = is4;
         n_entries_ = static_cast<uint32_t>(std::min<uint64_t>(schema_entries_, 0xffffffffull));
         table_cap_ = 0;
         loaded_ = true;
@@ -287,7 +311,7 @@ bool EngramExtension::apply_ple(const PleHash& hash, strata::kernels::PleTable& 
 bool EngramExtension::apply_logits(const int32_t hist8[8], const int32_t* ids, int N, int n_logits,
                                    int V, float* logits, int* argmax_out) const {
     if (!logit_active() || n_logits <= 0 || V <= 0 || !logits) return true;
-    if (version_ == 2 || version_ == 3) return apply_logits_v2(hist8, ids, N, n_logits, V, logits, argmax_out);
+    if (version_ == 2 || version_ == 3 || version_ == 4) return apply_logits_v2(hist8, ids, N, n_logits, V, logits, argmax_out);
     const int32_t* hist4 = hist8 + 4;
     for (int j = 0; j < n_logits; ++j) {
         const int p = N - n_logits + j;
@@ -349,7 +373,7 @@ bool EngramExtension::apply_logits_v2(const int32_t hist8[8], const int32_t* ids
             int32_t vals[8];
             const int len = schema_len[s];
             for (int i = 0; i < len; ++i) vals[i] = w8[schema_idx[s][i]];
-            const uint64_t key = schema_key(vals, len);
+            const uint64_t key = key_v2_ ? schema_key_v2(vals, len) : schema_key(vals, len);
             const std::vector<Entry>& tab = schemas_[s];
             size_t lo = 0, hi = tab.size();
             while (lo < hi) {
