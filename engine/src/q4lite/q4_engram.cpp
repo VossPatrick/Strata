@@ -18,21 +18,40 @@ constexpr uint64_t kGolden = 0x9E3779B97F4A7C15ull;
 constexpr uint64_t kFoldSeed = 0x51A7ull;
 constexpr uint64_t kMul[4] = {0x9E3779B97F4A7C15ull, 0xC2B2AE3D27D4EB4Full,
                               0x165667B19E3779F9ull, 0x27D4EB2F165667C5ull};
-// ORBXENG2 schema order must match FEATURE_SCHEMAS in
-// archive/orbis-ngram/engram-extension/learn_fusion.py / export_native_bank_v2.py.
-constexpr int kSchemaLen[11] = {4, 2, 3, 2, 3, 2, 2, 2, 2, 3, 2};
-constexpr int kSchemaIdx[11][4] = {
-    {0, 1, 2, 3},  // QUAD_ABCD
-    {2, 3, 0, 0},  // CD
-    {1, 2, 3, 0},  // BCD
-    {1, 2, 0, 0},  // BC
-    {0, 1, 2, 0},  // ABC
-    {0, 1, 0, 0},  // AB
-    {0, 2, 0, 0},  // AC
-    {1, 3, 0, 0},  // BD
-    {1, 3, 0, 0},  // SKIP_A_C
-    {0, 2, 3, 0},  // SKIP_B_D
-    {0, 3, 0, 0},  // SKIP_A_D_4
+// ORBXENG2 / ORBXENG3 schema indices are positions in the 8-token context
+// window ending at the current input token p (w8[0]=p-7 .. w8[7]=p).
+// The target next token E is at p+1, so offset o from target is w8[7+1+o].
+constexpr int kSchemaLen11[11] = {4, 2, 3, 2, 3, 2, 2, 2, 2, 3, 2};
+constexpr int kSchemaIdx11[11][8] = {
+    {4, 5, 6, 7, 0, 0, 0, 0},
+    {6, 7, 0, 0, 0, 0, 0, 0},
+    {5, 6, 7, 0, 0, 0, 0, 0},
+    {5, 6, 0, 0, 0, 0, 0, 0},
+    {4, 5, 6, 0, 0, 0, 0, 0},
+    {4, 5, 0, 0, 0, 0, 0, 0},
+    {4, 6, 0, 0, 0, 0, 0, 0},
+    {5, 7, 0, 0, 0, 0, 0, 0},
+    {5, 7, 0, 0, 0, 0, 0, 0},  // old SKIP_A_C duplicate in ORBXENG2
+    {4, 6, 7, 0, 0, 0, 0, 0},
+    {4, 7, 0, 0, 0, 0, 0, 0},
+};
+constexpr int kSchemaLen15[15] = {4, 2, 3, 2, 3, 2, 2, 2, 3, 3, 2, 5, 6, 7, 8};
+constexpr int kSchemaIdx15[15][8] = {
+    {4, 5, 6, 7},                  // QUAD_ABCD
+    {6, 7, 0, 0, 0, 0, 0, 0},      // CD
+    {5, 6, 7, 0, 0, 0, 0, 0},      // BCD
+    {5, 6, 0, 0, 0, 0, 0, 0},      // BC
+    {4, 5, 6, 0, 0, 0, 0, 0},      // ABC
+    {4, 5, 0, 0, 0, 0, 0, 0},      // AB
+    {4, 6, 0, 0, 0, 0, 0, 0},      // AC
+    {5, 7, 0, 0, 0, 0, 0, 0},      // BD
+    {4, 5, 7, 0, 0, 0, 0, 0},      // ABD
+    {4, 6, 7, 0, 0, 0, 0, 0},      // ACD
+    {4, 7, 0, 0, 0, 0, 0, 0},      // AD
+    {3, 4, 5, 6, 7, 0, 0, 0},      // PENTA (5 context tokens)
+    {2, 3, 4, 5, 6, 7, 0, 0},      // HEXA (6)
+    {1, 2, 3, 4, 5, 6, 7, 0},      // HEPTA (7)
+    {0, 1, 2, 3, 4, 5, 6, 7},      // OCTA (8)
 };
 constexpr uint32_t kFusionTopK = 8192;  // matches the top-K used to build the fusion features
 
@@ -49,6 +68,23 @@ int parse_mode(const std::string& s) {
     if (s == "logit" || s == "2") return 2;
     if (s == "hybrid" || s == "all" || s == "both" || s == "3") return 3;
     return -2;
+}
+// window8(hist8, ids, p): last up to 8 tokens ending at ids[p], oldest first.
+// hist8 holds the last 8 tokens before ids[0], oldest first.
+void window8(const int32_t hist8[8], const int32_t* ids, int p, int32_t eos, int32_t out[8]) {
+    for (int k = 0; k < 8; ++k) {
+        const int idx = p - 7 + k;
+        if (idx >= 0) out[k] = ids[idx];
+        else {
+            const int h = idx + 8;
+            out[k] = (h >= 0 && h < 8) ? hist8[h] : eos;
+        }
+    }
+    for (int k = 6; k >= 0; --k) {
+        if (out[k] == eos) {
+            for (int j = 0; j <= k; ++j) out[j] = eos;
+        }
+    }
 }
 // window4(hist4, ids, p): last four tokens ending at ids[p], oldest first.
 // hist4 holds the last 4 tokens before ids[0], oldest first.
@@ -91,7 +127,7 @@ uint64_t EngramExtension::fold_key4(int32_t a, int32_t b, int32_t c, int32_t d) 
 uint64_t EngramExtension::schema_key(const int32_t* vals, int n) {
     uint64_t acc = 0;
     for (int i = 0; i < n; ++i) {
-        const uint64_t term = static_cast<uint64_t>(static_cast<int64_t>(vals[i])) * kMul[i] + kFoldSeed +
+        const uint64_t term = static_cast<uint64_t>(static_cast<int64_t>(vals[i])) * kMul[i % 4] + kFoldSeed +
                               static_cast<uint64_t>(i) * kGolden;
         acc ^= splitmix64(term);
     }
@@ -112,26 +148,31 @@ bool EngramExtension::load(const std::string& path, const std::string& mode_over
     FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) { err = "engram bank: cannot open " + path; return false; }
     char magic[8];
-    if (!read_exact(f, magic, 8) || (std::memcmp(magic, "ORBXENG1", 8) != 0 && std::memcmp(magic, "ORBXENG2", 8) != 0)) {
-        std::fclose(f); err = "engram bank: bad magic in " + path; return false;
-    }
-    const bool v2 = std::memcmp(magic, "ORBXENG2", 8) == 0;
+    if (!read_exact(f, magic, 8)) { std::fclose(f); err = "engram bank: short magic in " + path; return false; }
+    const bool is3 = std::memcmp(magic, "ORBXENG3", 8) == 0;
+    const bool is2 = std::memcmp(magic, "ORBXENG2", 8) == 0;
+    const bool is1 = std::memcmp(magic, "ORBXENG1", 8) == 0;
+    if (!is1 && !is2 && !is3) { std::fclose(f); err = "engram bank: bad magic in " + path; return false; }
+    const bool v2 = is2 || is3;
     uint32_t version = 0, mode = 0;
     float ea = 0, la = 0;
     if (v2) {
         uint32_t n_features = 0, n_schemas = 0;
         bool ok = read_u32(f, version) && read_u32(f, mode) && read_f32(f, ea) && read_f32(f, la) &&
                   read_u32(f, n_features) && read_f32(f, c0_);
-        if (!ok || version != 2 || n_features != 65) {
-            std::fclose(f); err = "engram bank v2: bad header or unsupported feature count"; return false;
+        const uint32_t want_ver = is3 ? 3u : 2u;
+        if (!ok || version != want_ver || (n_features != 65 && n_features != 81)) {
+            std::fclose(f); err = "engram bank v2/v3: bad header or unsupported feature count"; return false;
         }
         coef_.resize(n_features);
+        n_features_ = static_cast<int>(n_features);
         for (uint32_t i = 0; i < n_features; ++i) {
-            if (!read_f32(f, coef_[i])) { std::fclose(f); coef_.clear(); err = "engram bank v2: truncated coefficients"; return false; }
+            if (!read_f32(f, coef_[i])) { std::fclose(f); coef_.clear(); err = "engram bank v2/v3: truncated coefficients"; return false; }
         }
-        if (!read_u32(f, n_schemas) || n_schemas != 11) {
-            std::fclose(f); coef_.clear(); err = "engram bank v2: expected 11 schemas"; return false;
+        if (!read_u32(f, n_schemas) || (n_schemas != 11 && n_schemas != 15) || n_features != 21 + 4 * n_schemas) {
+            std::fclose(f); coef_.clear(); err = "engram bank v2/v3: expected 11 or 15 schemas"; return false;
         }
+        n_schemas_ = static_cast<int>(n_schemas);
         schemas_.resize(n_schemas);
         for (uint32_t s = 0; s < n_schemas; ++s) {
             uint32_t n = 0;
@@ -151,7 +192,7 @@ bool EngramExtension::load(const std::string& path, const std::string& mode_over
             schema_entries_ += n;
         }
         std::fclose(f);
-        version_ = 2;
+        version_ = is3 ? 3 : 2;
         n_entries_ = static_cast<uint32_t>(std::min<uint64_t>(schema_entries_, 0xffffffffull));
         table_cap_ = 0;
         loaded_ = true;
@@ -243,10 +284,11 @@ bool EngramExtension::apply_ple(const PleHash& hash, strata::kernels::PleTable& 
     return true;
 }
 
-bool EngramExtension::apply_logits(const int32_t hist4[4], const int32_t* ids, int N, int n_logits,
+bool EngramExtension::apply_logits(const int32_t hist8[8], const int32_t* ids, int N, int n_logits,
                                    int V, float* logits, int* argmax_out) const {
     if (!logit_active() || n_logits <= 0 || V <= 0 || !logits) return true;
-    if (version_ == 2) return apply_logits_v2(hist4, ids, N, n_logits, V, logits, argmax_out);
+    if (version_ == 2 || version_ == 3) return apply_logits_v2(hist8, ids, N, n_logits, V, logits, argmax_out);
+    const int32_t* hist4 = hist8 + 4;
     for (int j = 0; j < n_logits; ++j) {
         const int p = N - n_logits + j;
         if (p < 0 || p >= N) continue;
@@ -275,32 +317,38 @@ bool EngramExtension::apply_logits(const int32_t hist4[4], const int32_t* ids, i
     return true;
 }
 
-bool EngramExtension::apply_logits_v2(const int32_t hist4[4], const int32_t* ids, int N, int n_logits,
+bool EngramExtension::apply_logits_v2(const int32_t hist8[8], const int32_t* ids, int N, int n_logits,
                                       int V, float* logits, int* argmax_out) const {
-    if (schemas_.size() != 11 || coef_.size() != 65) return false;
+    const int n_schemas = n_schemas_ > 0 ? n_schemas_ : static_cast<int>(schemas_.size());
+    const int n_features = n_features_ > 0 ? n_features_ : static_cast<int>(coef_.size());
+    if (n_schemas != 11 && n_schemas != 15) return false;
+    if (n_features != 21 + 4 * n_schemas || static_cast<int>(coef_.size()) != n_features) return false;
+    const int* schema_len = n_schemas == 15 ? kSchemaLen15 : kSchemaLen11;
+    const int (*schema_idx)[8] = n_schemas == 15 ? kSchemaIdx15 : kSchemaIdx11;
     struct Cand {
         int32_t token = -1;
         uint32_t max_count = 0, sum_count = 0;
         float sum_share = 0.0f;
         uint8_t n_any = 0;
-        bool present[11] = {};
-        uint32_t counts[11] = {};
-        float shares[11] = {};
+        bool present[15] = {};
+        uint32_t counts[15] = {};
+        float shares[15] = {};
     };
     std::vector<float> tmp;
     tmp.reserve(static_cast<size_t>(V));
     const bool need_rank = coef_[2] != 0.0f;
+    const bool positive_only = version_ >= 3;
     for (int j = 0; j < n_logits; ++j) {
         const int p = N - n_logits + j;
         if (p < 0 || p >= N) continue;
-        int32_t w4[4];
-        window4(hist4, ids, p, 248044, w4);
-        Cand cands[11];
+        int32_t w8[8];
+        window8(hist8, ids, p, 248044, w8);
+        Cand cands[15];
         int nc = 0;
-        for (int s = 0; s < 11; ++s) {
-            int32_t vals[4];
-            const int len = kSchemaLen[s];
-            for (int i = 0; i < len; ++i) vals[i] = w4[kSchemaIdx[s][i]];
+        for (int s = 0; s < n_schemas; ++s) {
+            int32_t vals[8];
+            const int len = schema_len[s];
+            for (int i = 0; i < len; ++i) vals[i] = w8[schema_idx[s][i]];
             const uint64_t key = schema_key(vals, len);
             const std::vector<Entry>& tab = schemas_[s];
             size_t lo = 0, hi = tab.size();
@@ -314,7 +362,7 @@ bool EngramExtension::apply_logits_v2(const int32_t hist4[4], const int32_t* ids
             int ci = -1;
             for (int k = 0; k < nc; ++k) if (cands[k].token == e.token) { ci = k; break; }
             if (ci < 0) {
-                if (nc >= 11) continue;
+                if (nc >= 15) continue;
                 ci = nc++;
                 cands[ci].token = e.token;
             }
@@ -344,12 +392,13 @@ bool EngramExtension::apply_logits_v2(const int32_t hist4[4], const int32_t* ids
             threshold = tmp[kFusionTopK - 1];
         }
         struct Pending { int32_t token; float bias; };
-        Pending pend[11];
+        Pending pend[15];
         int n_pending = 0;
         for (int k = 0; k < nc; ++k) {
             const Cand& c = cands[k];
             const int32_t e = c.token;
             if (e < 0 || e >= V) { ++c_logit_token_oob_; continue; }
+            if (positive_only && e == top1_id) continue;
             const float cand_logit = row[e];
             if (filter_topk && cand_logit < threshold) continue;  // outside the top-K candidate filter used in training
             int rank = 0;
@@ -361,7 +410,7 @@ bool EngramExtension::apply_logits_v2(const int32_t hist4[4], const int32_t* ids
             } else if (e == top1_id) {
                 rank = 0;
             }
-            double phi[65] = {};
+            double phi[81] = {};
             phi[0] = 1.0;
             phi[1] = 1.0;
             phi[2] = static_cast<double>(rank);
@@ -374,7 +423,7 @@ bool EngramExtension::apply_logits_v2(const int32_t hist4[4], const int32_t* ids
             phi[10] = static_cast<double>(c.n_any);
             phi[11] = static_cast<double>(c.n_any);
             phi[17] = gap * phi[7];
-            for (int s = 0; s < 11; ++s) {
+            for (int s = 0; s < n_schemas; ++s) {
                 if (!c.present[s]) continue;
                 const int base = 21 + s * 4;
                 phi[base + 0] = 1.0;
@@ -383,8 +432,9 @@ bool EngramExtension::apply_logits_v2(const int32_t hist4[4], const int32_t* ids
                 phi[base + 3] = 1.0;
             }
             double bias = static_cast<double>(c0_);
-            for (int i = 0; i < 65; ++i) bias += static_cast<double>(coef_[i]) * phi[i];
+            for (int i = 0; i < n_features; ++i) bias += static_cast<double>(coef_[i]) * phi[i];
             bias *= static_cast<double>(logit_alpha_);
+            if (positive_only && bias <= 0.0) continue;
             if (bias != 0.0 && std::isfinite(bias)) {
                 pend[n_pending].token = e;
                 pend[n_pending].bias = static_cast<float>(bias);

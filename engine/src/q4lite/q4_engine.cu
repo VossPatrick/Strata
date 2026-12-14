@@ -253,7 +253,7 @@ struct Q4Engine::Impl {
     PleHash hash;
     int32_t ple_ctx[2];
     std::unique_ptr<EngramExtension> engram;   // opt-in ORBIS Engram extension (empty bank = off)
-    int32_t engram_hist[4] = {248044, 248044, 248044, 248044};  // last 4 tokens before the next chunk (oldest first)
+    int32_t engram_hist[8] = {248044, 248044, 248044, 248044, 248044, 248044, 248044, 248044};  // last 8 tokens before the next chunk (oldest first)
     std::vector<int32_t> ids_hist;     // all tokens fed so far (PLE needs only the last two; kept for debugging)
     // device buffers
     int* d_ids = nullptr;
@@ -885,7 +885,7 @@ void Q4Engine::reset() {
     pos_ = 0;
     I.ids_hist.clear();
     I.ple_ctx[0] = I.ple_ctx[1] = m_ ? m_->cfg.eos_id : 248044;
-    for (int i = 0; i < 4; ++i) I.engram_hist[i] = m_ ? m_->cfg.eos_id : 248044;
+    for (int i = 0; i < 8; ++i) I.engram_hist[i] = m_ ? m_->cfg.eos_id : 248044;
     I.pre_valid = false;
     I.hint.clear();
     if (I.spec_off_inited) I.spec_off.ple_cancel_batch(I.ple);
@@ -1789,7 +1789,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             if (!I.ple->gather_batch(I.ple_rows.data(), static_cast<size_t>(N), I.ple_host.data(), err)) { err = "PLE gather: " + err; ok = false; return; }
         }
         if (I.engram && I.engram->embed_active() && I.ple) {
-            if (!I.engram->apply_ple(I.hash, *I.ple, I.engram_hist, ids, N, c.ple_dim, I.ple_host.data(), err)) { ok = false; return; }
+            if (!I.engram->apply_ple(I.hash, *I.ple, I.engram_hist + 4, ids, N, c.ple_dim, I.ple_host.data(), err)) { ok = false; return; }
         }
         I.pre_valid = false;
         if (!cu_ok(cudaMemcpyAsync(I.ple_emb, I.ple_host.data(), static_cast<size_t>(N) * c.ple_dim * sizeof(float), cudaMemcpyHostToDevice, s), "ple H2D", err)) { ok = false; return; }
@@ -2629,8 +2629,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     }
     if (I.engram && I.engram->enabled()) {
         for (int i = 0; i < N; ++i) {
-            I.engram_hist[0] = I.engram_hist[1]; I.engram_hist[1] = I.engram_hist[2];
-            I.engram_hist[2] = I.engram_hist[3]; I.engram_hist[3] = ids[i];
+            for (int k = 0; k < 7; ++k) I.engram_hist[k] = I.engram_hist[k + 1];
+            I.engram_hist[7] = ids[i];
         }
     }
     last_forward_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();

@@ -78,7 +78,7 @@ public:
     // Logit-fusion mode: modify host logits [n_logits * V] in place for the
     // rows corresponding to the last n_logits tokens of ids[0..N).  If
     // argmax_out is non-null it is recomputed for modified rows.
-    bool apply_logits(const int32_t hist4[4], const int32_t* ids, int N, int n_logits,
+    bool apply_logits(const int32_t hist8[8], const int32_t* ids, int N, int n_logits,
                       int V, float* logits, int* argmax_out) const;
 
     void report() const;
@@ -94,11 +94,13 @@ private:
     std::vector<Slot> table_;
     // ORBXENG2: 11 top-1 schema banks + raw linear fusion coefficients
     int version_ = 1;
+    int n_features_ = 0;
+    int n_schemas_ = 0;
     std::vector<std::vector<Entry>> schemas_;
     std::vector<float> coef_;
     float c0_ = 0.0f;
     uint64_t schema_entries_ = 0;
-    bool apply_logits_v2(const int32_t hist4[4], const int32_t* ids, int N, int n_logits,
+    bool apply_logits_v2(const int32_t hist8[8], const int32_t* ids, int N, int n_logits,
                          int V, float* logits, int* argmax_out) const;
     // activation / telemetry counters (no hot-row / cache logic)
     mutable uint64_t c_embed_calls_ = 0, c_embed_positions_ = 0, c_embed_rows_ = 0;
