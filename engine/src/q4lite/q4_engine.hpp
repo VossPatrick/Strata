@@ -49,6 +49,11 @@ struct EngineOptions {
     int moe_tc_mode = -1;        // activation split of the expert tensor-core kernels: 0 = hi + lo fp16 (22 bits), 1 = three terms, 4 = fp16 activations (-1 = STRATA_Q4_MOE_TC_MODE, else 0)
     bool allow_wide_win = true;  // allow 64-token Wide verify arena allocation when bw::wide_win_on(device) is active (false on 24 GB cards with < 512 MiB headroom)
     bool warm_df2_windows = false; // warm N=8..16 verify window kernels when DFlash2 is explicitly selected (off when DFlash2 is not selected)
+    // Opt-in ORBIS Engram extension (reconstructed VMAX-QUAD + folding).  Empty = off (byte-identical baseline).
+    std::string engram_bank;       // --engram-bank PATH (ORBXENG1 binary bank)
+    std::string engram_mode;       // --engram-mode off|embed|logit|hybrid (empty = header)
+    float engram_embed_alpha = -1.0f;   // --engram-embed-alpha F (-1 = header)
+    float engram_logit_alpha = -1.0f;   // --engram-logit-alpha F (-1 = header)
 };
 
 class Mixers;   // q4_mixers.hpp

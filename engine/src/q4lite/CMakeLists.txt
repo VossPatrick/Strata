@@ -72,6 +72,7 @@ add_library(q4lite_core STATIC
   ${engine_root}/src/ling32/ling32_vision.cpp
   q4_file.cpp
   q4_ple.cpp
+  q4_engram.cpp
   q4_moe_cpu.cpp
   q4_moe_cpu_rdna23.cpp
   q4_tier.cpp q4_draft.cpp

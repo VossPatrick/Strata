@@ -1,0 +1,36 @@
+name: engram-build
+
+on:
+  push:
+    branches: [ engram-extension ]
+  workflow_dispatch:
+
+jobs:
+  build-q4lite:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install CUDA toolkit
+        uses: Jimver/cuda-toolkit@v0.2.36
+        with:
+          cuda: '13.2.0'
+          method: 'local'
+          sub-packages: '["nvcc", "visual_studio_integration"]'
+      - name: Setup MSVC developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Configure strata-q4-lite
+        shell: cmd
+        run: cmake -S engine/src/q4lite -B build-q4lite -G Ninja -DCMAKE_BUILD_TYPE=Release -DQ4LITE_CUDA_ARCH=86
+      - name: Build strata-q4-lite
+        shell: cmd
+        run: cmake --build build-q4lite --target strata-q4-lite -j 4
+      - name: Show binary
+        shell: cmd
+        run: dir build-q4lite\strata-q4-lite.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: strata-q4-lite-engram
+          path: build-q4lite/strata-q4-lite.exe
+          retention-days: 7

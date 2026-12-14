@@ -1,5 +1,6 @@
 // src/q4lite/q4_engine.cu - see q4_engine.hpp
 #include "q4_engine.hpp"
+#include "q4_engram.hpp"
 #include "q4_arch_switches.hpp"
 #include "q4_hc_bf16_prefill.cuh"
 #include "q4_batch_bw.hpp"
@@ -251,6 +252,8 @@ struct Q4Engine::Impl {
     strata::kernels::PleTable* ple = nullptr;
     PleHash hash;
     int32_t ple_ctx[2];
+    std::unique_ptr<EngramExtension> engram;   // opt-in ORBIS Engram extension (empty bank = off)
+    int32_t engram_hist[4] = {248044, 248044, 248044, 248044};  // last 4 tokens before the next chunk (oldest first)
     std::vector<int32_t> ids_hist;     // all tokens fed so far (PLE needs only the last two; kept for debugging)
     // device buffers
     int* d_ids = nullptr;
@@ -598,6 +601,19 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
         I.pre_rows.resize(I.ple_rows.size());
         I.hash.init(c.ngram, c.ngram_heads, c.ngram_vocab_base, c.V, c.ngram_seed, 0, c.eos_id);
     }
+    if (!opt.engram_bank.empty()) {
+        I.engram.reset(new EngramExtension);
+        if (!I.engram->load(opt.engram_bank, opt.engram_mode, opt.engram_embed_alpha, opt.engram_logit_alpha, err)) return false;
+        if (I.engram->enabled()) {
+            if (opt.slots > 1) { err = "engram extension: --parallel > 1 is not supported by this build"; return false; }
+            if (I.engram->embed_active() && (!I.ple || !has_ple)) { err = "engram embed mode requires --ple-gguf and a model with PLE layers"; return false; }
+            I.graphs = false;   // single generic forward path: the host engram hooks run exactly once per token
+            std::fprintf(stderr, "q4lite engram: bank loaded: %s entries=%u cap=%u mode=%d embed_alpha=%g logit_alpha=%g%s\n",
+                         opt.engram_bank.c_str(), I.engram->entries(), I.engram->table_cap(), I.engram->mode_mask(),
+                         static_cast<double>(I.engram->embed_alpha()), static_cast<double>(I.engram->logit_alpha()),
+                         I.graphs ? "" : " (graphs off)");
+        }
+    }
     if (!dalloc(&I.d_argmax, static_cast<size_t>(std::max(opt.logits_rows, bw::enabled(opt.device) ? 64 : 16)), "argmax", err) || !dalloc(&I.d_keep, 8, "keep", err) || !dalloc(&I.d_p0, 8, "p0", err)) return false;
 #if !defined(STRATA_USE_HIP)
     // Volta sm_70 has +8.9% FP16 prompt-attn baseline KL; skip lossy 7-bit Q8Blk MoE activations on sm_70
@@ -855,6 +871,7 @@ void Q4Engine::destroy() {
     I.pf_stage_bytes = 0;
     I.h_stage_slots = 0;
     I.spec_verify = false;
+    if (I.engram) { I.engram->report(); I.engram.reset(); }
     m_ = nullptr;
 }
 
@@ -868,6 +885,7 @@ void Q4Engine::reset() {
     pos_ = 0;
     I.ids_hist.clear();
     I.ple_ctx[0] = I.ple_ctx[1] = m_ ? m_->cfg.eos_id : 248044;
+    for (int i = 0; i < 4; ++i) I.engram_hist[i] = m_ ? m_->cfg.eos_id : 248044;
     I.pre_valid = false;
     I.hint.clear();
     if (I.spec_off_inited) I.spec_off.ple_cancel_batch(I.ple);
@@ -1770,6 +1788,9 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             }
             if (!I.ple->gather_batch(I.ple_rows.data(), static_cast<size_t>(N), I.ple_host.data(), err)) { err = "PLE gather: " + err; ok = false; return; }
         }
+        if (I.engram && I.engram->embed_active() && I.ple) {
+            if (!I.engram->apply_ple(I.hash, *I.ple, I.engram_hist, ids, N, c.ple_dim, I.ple_host.data(), err)) { ok = false; return; }
+        }
         I.pre_valid = false;
         if (!cu_ok(cudaMemcpyAsync(I.ple_emb, I.ple_host.data(), static_cast<size_t>(N) * c.ple_dim * sizeof(float), cudaMemcpyHostToDevice, s), "ple H2D", err)) { ok = false; return; }
     };
@@ -2563,9 +2584,12 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     }
     capture(c.n_layers, "mixer_out", I.x, D);
     sec("hc_final");
-    if (n_logits > 0 && logits) {
-        logits->resize(static_cast<size_t>(n_logits) * c.V);
-        if (!cu_ok(cudaMemcpyAsync(logits->data(), I.lg, logits->size() * sizeof(float), cudaMemcpyDeviceToHost, s), "logits D2H", err)) return false;
+    const bool engram_logit = I.engram && I.engram->logit_active() && (logits != nullptr || argmax_out != nullptr);
+    std::vector<float> engram_logit_tmp;
+    if (n_logits > 0 && (logits || engram_logit)) {
+        std::vector<float>* ldst = logits ? logits : &engram_logit_tmp;
+        ldst->resize(static_cast<size_t>(n_logits) * c.V);
+        if (!cu_ok(cudaMemcpyAsync(ldst->data(), I.lg, ldst->size() * sizeof(float), cudaMemcpyDeviceToHost, s), "logits D2H", err)) return false;
     }
     if (n_logits > 0 && argmax_out) {
         if (!use_vhead_bp) gpu::argmax_rows_q4(I.lg, n_logits, c.V, I.d_argmax, 0, s);
@@ -2578,6 +2602,10 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         }
     }
     if (!cu_ok(cudaStreamSynchronize(s), "forward", err)) return false;
+    if (engram_logit && n_logits > 0) {
+        float* lh = logits ? logits->data() : engram_logit_tmp.data();
+        if (!I.engram->apply_logits(I.engram_hist, ids, N, n_logits, c.V, lh, argmax_out)) { err = "engram logit fusion failed"; return false; }
+    }
     sec("head_sync");
     // PLE context: the last ngram - 1 tokens of the sequence
     if (I.seg) {   // n consecutive tokens of each segment's slot
@@ -2598,6 +2626,12 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     } else {
         for (int i = 0; i < N; ++i) { I.ple_ctx[0] = I.ple_ctx[1]; I.ple_ctx[1] = ids[i]; }
         pos_ += N;
+    }
+    if (I.engram && I.engram->enabled()) {
+        for (int i = 0; i < N; ++i) {
+            I.engram_hist[0] = I.engram_hist[1]; I.engram_hist[1] = I.engram_hist[2];
+            I.engram_hist[2] = I.engram_hist[3]; I.engram_hist[3] = ids[i];
+        }
     }
     last_forward_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return true;
