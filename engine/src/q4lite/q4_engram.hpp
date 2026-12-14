@@ -54,9 +54,16 @@ public:
         uint32_t count = 0;
         uint32_t reserved = 0;
     };
+    struct Entry {
+        uint64_t key = 0;
+        int32_t token = -1;
+        uint32_t count = 0;
+        float share = 0.0f;
+    };
 
-    // Key folding of A B C D (identical formula in archive/.../engram_math.py).
+    // Key folding of A B C D and of a schema subset (identical to engram_math.py).
     static uint64_t fold_key4(int32_t a, int32_t b, int32_t c, int32_t d);
+    static uint64_t schema_key(const int32_t* vals, int n);
     static uint64_t splitmix64(uint64_t x);
 
     // Look up a folded key in the first-wins open-addressed table.
@@ -85,6 +92,14 @@ private:
     uint32_t n_entries_ = 0;
     uint32_t table_cap_ = 0;
     std::vector<Slot> table_;
+    // ORBXENG2: 11 top-1 schema banks + raw linear fusion coefficients
+    int version_ = 1;
+    std::vector<std::vector<Entry>> schemas_;
+    std::vector<float> coef_;
+    float c0_ = 0.0f;
+    uint64_t schema_entries_ = 0;
+    bool apply_logits_v2(const int32_t hist4[4], const int32_t* ids, int N, int n_logits,
+                         int V, float* logits, int* argmax_out) const;
     // activation / telemetry counters (no hot-row / cache logic)
     mutable uint64_t c_embed_calls_ = 0, c_embed_positions_ = 0, c_embed_rows_ = 0;
     mutable uint64_t c_logit_rows_ = 0, c_logit_hits_ = 0, c_logit_misses_ = 0, c_logit_modified_ = 0;

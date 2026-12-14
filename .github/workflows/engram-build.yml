@@ -15,7 +15,6 @@ jobs:
         with:
           cuda: '13.2.0'
           method: 'local'
-          sub-packages: '["nvcc", "visual_studio_integration"]'
       - name: Setup MSVC developer environment
         uses: ilammy/msvc-dev-cmd@v1
         with:
