@@ -89,7 +89,7 @@ private:
     mutable uint64_t c_embed_calls_ = 0, c_embed_positions_ = 0, c_embed_rows_ = 0;
     mutable uint64_t c_logit_rows_ = 0, c_logit_hits_ = 0, c_logit_misses_ = 0, c_logit_modified_ = 0;
     mutable uint64_t c_logit_token_oob_ = 0;
-    bool reported_ = false;
+    mutable bool reported_ = false;
 };
 
 }  // namespace strata::q4lite

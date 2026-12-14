@@ -31,11 +31,6 @@ int parse_mode(const std::string& s) {
     if (s == "hybrid" || s == "all" || s == "both" || s == "3") return 3;
     return -2;
 }
-void add3(int32_t* raw, int count) {
-    int n = count;
-    if (n > 4) n = 4;
-    for (int i = 0; i < n; ++i) raw[i] = 248044;
-}
 // window4(hist4, ids, p): last four tokens ending at ids[p], oldest first.
 // hist4 holds the last 4 tokens before ids[0], oldest first.
 void window4(const int32_t hist4[4], const int32_t* ids, int p, int32_t eos, int32_t out[4]) {
@@ -134,7 +129,7 @@ bool EngramExtension::apply_ple(const PleHash& hash, strata::kernels::PleTable& 
                                 const int32_t hist4[4], const int32_t* ids, int N, int ple_dim,
                                 float* ple_host, std::string& err) {
     if (!embed_active() || N <= 0 || ple_dim <= 0 || !ple_host) return true;
-    const size_t nh = static_cast<size_t>(PLE_N_HEADS);
+    const size_t nh = static_cast<size_t>(strata::kernels::PLE_N_HEADS);
     if (hash.vocab.size() != nh || hash.offset.size() != nh) {
         err = "engram embed: unexpected PLE head count";
         return false;
