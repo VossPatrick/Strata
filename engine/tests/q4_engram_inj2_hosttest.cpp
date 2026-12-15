@@ -182,6 +182,14 @@ int main(int argc, char** argv) {
             bool ok = e2.load_proof_ledger((dir + "/" + name).c_str(), er2);
             check(!ok && !e2.proof_ledger_loaded() && !er2.empty(), (std::string("proof gate: reject ") + name).c_str());
         }
+        // ring closure: two agreeing paths through identity relation must be accepted
+        {
+            EngramExtension ering; std::string ering_err;
+            check(ering.load_inject((dir + "/valid.inj2").c_str(), ering_err), "proof gate: ring bank loads");
+            check(ering.load_proof_ledger((dir + "/ring_agree.proof").c_str(), ering_err),
+                  "proof gate: ring closure agreeing parallel paths accepted");
+            check(ering.proof_ledger_loaded() && ering.proof_admit_count() == 2, "proof gate: ring counts");
+        }
         // valid ledger rejects a bank containing an unadmitted entry or wrong provenance/key
         for (const char* bank : {"valid_extra.inj2", "valid_wrongprov.inj2"}) {
             EngramExtension e3; std::string er3;
