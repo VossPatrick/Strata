@@ -1192,7 +1192,7 @@ int main(int argc, char** argv) {
             const int co = static_cast<int>(j.at("cont_offset").i());
             const int rows = j.get("rows") ? static_cast<int>(j.at("rows").i()) : 160;
             std::vector<int> job_targets;
-            if (const auto* tv = j.get("targets"); tv && tv->t == JVal::Arr) {
+            if (const auto* tv = j.get("targets"); tv && tv->t == strata::ling32::json::JVal::Arr) {
                 for (const auto& v : tv->a) job_targets.push_back(static_cast<int>(v.i()));
             }
             const int P = static_cast<int>(ids.size());
