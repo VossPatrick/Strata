@@ -73,6 +73,7 @@ add_library(q4lite_core STATIC
   q4_file.cpp
   q4_ple.cpp
   q4_engram.cpp
+  q4_adelic.cpp
   q4_moe_cpu.cpp
   q4_moe_cpu_rdna23.cpp
   q4_tier.cpp q4_draft.cpp
@@ -218,6 +219,10 @@ endif()
 
 # the prompt side of pictures (placeholder expansion, M-RoPE layout): no GPU, no weights
 enable_testing()
+add_executable(q4_adelic_hosttest ${engine_root}/tests/q4_adelic_hosttest.cpp q4_adelic.cpp)
+target_include_directories(q4_adelic_hosttest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME q4_adelic_hosttest COMMAND q4_adelic_hosttest)
+
 add_executable(q4_vision_prompt_test ${engine_root}/tests/q4lite/q4_vision_prompt_test.cpp)
 target_link_libraries(q4_vision_prompt_test PRIVATE q4lite_core)
 add_test(NAME q4_vision_prompt_test COMMAND q4_vision_prompt_test)

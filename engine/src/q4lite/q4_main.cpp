@@ -16,6 +16,7 @@
 #include "strata/q4lite/q4_file.hpp"
 
 #include "q4_engine.hpp"
+#include "q4_adelic.hpp"
 #include "q4_bw.hpp"
 #include "q4_dflash2_bw.hpp"
 #include "q4_serve.hpp"
@@ -68,6 +69,7 @@ using namespace strata::q4lite;
 namespace {
 struct Opts {
     std::string model, ple, ids_csv, ids_file, jobs, out, capture_dir, mtp, prompts;
+    std::string adelic_solve;        // --adelic-solve FILE: A0 native certificate (no model/GPU)
     std::string draft_kind, dflash2, draft_vocab, draft_tap, draft_fallback, lookup_sizes;
     float draft_conf = -1.0f;           // --draft-conf F (default 0.35 on sm_120 under STRATA_BW_Q4=1, else 0.0)
     int df2_tree_n = -1;                // --tree 0|1 or window width (-1 = auto 16 when bw::tree16_on else 8)
@@ -264,6 +266,7 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--vision-idle") o.vision_idle = std::atof(next());
         else if (a == "--vision-reserve-mib") o.vision_reserve_mib = std::atoll(next());
         else if (a == "--encode-image") o.encode_image = next();
+        else if (a == "--adelic-solve") o.adelic_solve = next();
         else if (a == "--loop" || a == "--loop-passes") o.loop_passes = std::atoi(next());   // (--loop-passes / --loop-adapter: the names the other engines and the app use)
         else if (a == "--loop-file" || a == "--loop-adapter") o.loop_file = next();
         else if (a == "--loop-coda") o.loop_coda = next();
@@ -385,6 +388,15 @@ int main(int argc, char** argv) {
 #endif
     if (o.mtp_q4_selftest) { std::string rep; const bool ok = mtp_q4_selftest(o.device, rep); std::printf("%smtp-q4-selftest: %s\n", rep.c_str(), ok ? "PASS" : "FAIL"); return ok ? 0 : 1; }
     if (!o.encode_image.empty()) return encode_image_mode(o);
+    if (!o.adelic_solve.empty()) {
+        std::ifstream af(o.adelic_solve);
+        if (!af) { std::fprintf(stderr, "adelic: cannot open %s\n", o.adelic_solve.c_str()); return 1; }
+        std::stringstream ss; ss << af.rdbuf();
+        std::string err; std::string js = strata::q4lite::adelic_solve_text(ss.str(), err);
+        if (!err.empty()) { std::fprintf(stderr, "adelic: %s\n", err.c_str()); return 1; }
+        std::printf("%s\n", js.c_str());
+        return js.find("\"verified\":true") != std::string::npos ? 0 : 1;
+    }
     if (o.model.empty()) { std::fprintf(stderr, "usage: strata-q4-lite --model FILE.strata [--ple-gguf PLE.gguf] (--ids ... | --jobs ... --out DIR | --info)\n"); return 2; }
     // STRATA_HALO_Q4=1 (q4_halo.hpp: off by default; only on a real Strix Halo - gfx1151, 40 CUs, integrated - anything else refuses with one line and runs the stock paths).
     // 1 = exact form (greedy ids identical to the switch off), 2 = fast form (STRATA_HALO_Q4_EXACT unset).  Every decision below that reads `halo` is the stock one when it is 0.
