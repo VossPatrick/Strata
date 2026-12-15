@@ -118,7 +118,7 @@ struct Opts {
     int kv_init_cells = 8192;           // --kv-init-cells N: KV cells mapped at start with --elastic
     int ring_slots = 0;                 // --ring-slots N: slots of the SSD tier's pinned ring (default 1024)
     std::string ple_io = "auto";         // --ple-io auto|direct|ram|mmap: the PLE (engram) table. auto: locked in RAM when it fits the RAM left after the experts, else read from the drive; direct: always the drive; ram: always RAM
-    std::string engram_bank, engram_inject, engram_mode; // --engram-bank PATH --engram-inject PATH --engram-mode off|embed|logit|hybrid
+    std::string engram_bank, engram_inject, engram_adapter, engram_mode; // --engram-bank PATH --engram-inject PATH --engram-adapter PATH --engram-mode off|embed|logit|hybrid
     float engram_embed_alpha = -1.0f, engram_logit_alpha = -1.0f;  // --engram-embed-alpha F --engram-logit-alpha F
     long long test_pin_limit_mib = 0;   // --test-pin-limit-mib N: test hook, a pinned request above N MiB fails (the fail-soft shrink of the RAM tier)
     int usage_swaps = 64;               // --usage-swaps N: swaps per round of the runtime expert usage tracking (0 = off)
@@ -185,6 +185,7 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--ple-io") o.ple_io = next();
         else if (a == "--engram-bank") o.engram_bank = next();
         else if (a == "--engram-inject") o.engram_inject = next();
+        else if (a == "--engram-adapter") o.engram_adapter = next();
         else if (a == "--engram-mode") o.engram_mode = next();
         else if (a == "--engram-embed-alpha") o.engram_embed_alpha = static_cast<float>(std::atof(next()));
         else if (a == "--engram-logit-alpha") o.engram_logit_alpha = static_cast<float>(std::atof(next()));
@@ -642,6 +643,7 @@ int main(int argc, char** argv) {
     }
     eo.engram_bank = o.engram_bank;
     eo.engram_inject = o.engram_inject;
+    eo.engram_adapter = o.engram_adapter;
     eo.engram_mode = o.engram_mode;
     eo.engram_embed_alpha = o.engram_embed_alpha;
     eo.engram_logit_alpha = o.engram_logit_alpha;
@@ -1193,6 +1195,46 @@ int main(int argc, char** argv) {
             const auto t0 = std::chrono::steady_clock::now();
             double fwd_ms = 0;   // engine time of the prefill chunks (without the host top-k of the logits)
             eng.reset();
+            // Optional activation capture dump (--capture-dir DIR): selected layers/tags only.
+            const std::string cap_layers_s = [] { const char* e = std::getenv("STRATA_CAPTURE_LAYERS"); return std::string(e ? e : "0"); }();
+            const std::string cap_tags_s = [] { const char* e = std::getenv("STRATA_CAPTURE_TAGS"); return std::string(e ? e : "h_in,ple_post_orig,ple_post_inject,h_out,embed"); }();
+            int cap_call = 0;
+            if (o.capture && !o.capture_dir.empty()) {
+                std::error_code ec;
+                std::filesystem::create_directories(o.capture_dir, ec);
+            }
+            auto cap_wanted = [&](int il, const std::string& tag) -> bool {
+                const std::string ls = "," + cap_layers_s + ",";
+                const std::string ts = "," + cap_tags_s + ",";
+                return ls.find("," + std::to_string(il) + ",") != std::string::npos && ts.find("," + tag + ",") != std::string::npos;
+            };
+            auto dump_caps = [&](int chunk_start, int n_tok, int nl) {
+                if (!o.capture || o.capture_dir.empty() || n_tok <= 0) return;
+                const auto& caps = eng.captures();
+                if (caps.empty()) return;
+                std::ofstream man(o.capture_dir + "/manifest.jsonl", std::ios::app);
+                for (const auto& kv : caps) {
+                    const std::string& key = kv.first;
+                    if (key.size() < 4 || key[0] != 'L') continue;
+                    const size_t dot = key.find('.');
+                    if (dot == std::string::npos) continue;
+                    int il = 0;
+                    try { il = std::stoi(key.substr(1, dot - 1)); } catch (...) { continue; }
+                    const std::string tag = key.substr(dot + 1);
+                    if (!cap_wanted(il, tag)) continue;
+                    const auto& data = kv.second;
+                    if (data.empty() || data.size() % static_cast<size_t>(n_tok) != 0) continue;
+                    const size_t width = data.size() / static_cast<size_t>(n_tok);
+                    const std::string fname = id + ".c" + std::to_string(cap_call) + "." + key + ".f32";
+                    std::ofstream bf(o.capture_dir + "/" + fname, std::ios::binary);
+                    bf.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size() * sizeof(float)));
+                    man << "{\"job\":\"" << id << "\",\"call\":" << cap_call << ",\"chunk_start\":" << chunk_start
+                        << ",\"n_tokens\":" << n_tok << ",\"n_logits\":" << nl << ",\"layer\":" << il
+                        << ",\"tag\":\"" << tag << "\",\"rows\":" << n_tok << ",\"width\":" << width
+                        << ",\"file\":\"" << fname << "\"}\n";
+                }
+                ++cap_call;
+            };
             const int K = std::min(o.top, V);
             std::vector<int32_t> top_ids(static_cast<size_t>(rows) * K);
             std::vector<float> top_lg(static_cast<size_t>(rows) * K), lse(rows);
@@ -1208,6 +1250,7 @@ int main(int argc, char** argv) {
                 if (nl && hi_p != b) { std::fprintf(stderr, "job %s: internal chunking error\n", id.c_str()); return 1; }
                 if (b < P - 1) eng.hint_next(ids.data() + b, std::min(o.max_tokens, P - 1 - b));
                 if (!eng.forward(ids.data() + a, n, nl, nl ? &lg : nullptr, err)) { std::fprintf(stderr, "forward: %s\n", err.c_str()); return 1; }
+                dump_caps(a, n, nl);
                 fwd_ms += eng.last_forward_ms;
                 for (int r = 0; r < nl; ++r) {
                     const int row = lo_p - co + r;
@@ -1219,6 +1262,7 @@ int main(int argc, char** argv) {
             }
             // the last position alone (R39 streams)
             if (!eng.forward(ids.data() + (P - 1), 1, 0, nullptr, err)) { std::fprintf(stderr, "forward: %s\n", err.c_str()); return 1; }
+            dump_caps(P - 1, 1, 0);
             std::vector<float> r39;
             eng.last_streams(r39, 1, err);
             if (!o.out.empty()) {

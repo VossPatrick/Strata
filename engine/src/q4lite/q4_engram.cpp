@@ -318,6 +318,77 @@ bool EngramExtension::compute_hidden_inject2(const int32_t hist8[8], const int32
     return true;
 }
 
+bool EngramExtension::load_adapter(const std::string& path, std::string& err) {
+    adapter_loaded_ = false;
+    adp_basis_.clear(); adp_coeff_.clear(); adp_rank_ = adp_dim_ = adp_site_layer_ = adp_dtype_ = 0; adp_gate_ = 0.0f;
+    auto fail = [&](const std::string& msg) { err = "engram adapter: " + msg + " in " + path; return false; };
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return fail("cannot open");
+    char magic[8];
+    if (!read_exact(f, magic, 8) || std::memcmp(magic, "ORBXADP1", 8) != 0) { std::fclose(f); return fail("bad magic"); }
+    uint32_t version = 0, rank = 0, dim = 0, site_layer = 0, dtype = 0, flags = 0, r0 = 0, r1 = 0, rf = 0;
+    float gate = 0.0f;
+    uint64_t payload_hash = 0;
+    bool ok = read_u32(f, version) && read_u32(f, rank) && read_u32(f, dim) && read_u32(f, site_layer) &&
+              read_u32(f, dtype) && read_u32(f, flags) && read_u32(f, r0) && read_u32(f, r1) &&
+              read_f32(f, gate) && read_u32(f, rf) && read_u64(f, payload_hash);
+    if (!ok) { std::fclose(f); return fail("truncated header"); }
+    if (version != 1) { std::fclose(f); return fail("bad version"); }
+    if (rank < 1 || rank > 64 || dim < 1 || dim > 65536 || site_layer > 255) { std::fclose(f); return fail("field out of range"); }
+    if (dtype != 0 || flags != 0 || r0 != 0 || r1 != 0 || rf != 0) { std::fclose(f); return fail("unsupported dtype or non-zero reserved fields"); }
+    if (!std::isfinite(gate)) { std::fclose(f); return fail("non-finite gate"); }
+    const uint64_t payload_bytes = 4ull * rank * dim + 4ull * rank;
+    if (payload_bytes > (512ull << 20)) { std::fclose(f); return fail("payload exceeds 512 MiB cap"); }
+    std::vector<uint8_t> payload(static_cast<size_t>(payload_bytes));
+    if (std::fread(payload.data(), 1, payload.size(), f) != payload.size()) { std::fclose(f); return fail("truncated payload"); }
+    uint8_t extra = 0;
+    if (std::fread(&extra, 1, 1, f) != 0) { std::fclose(f); return fail("trailing bytes after payload"); }
+    std::fclose(f);
+    uint64_t fnv = 14695981039346656037ull;
+    for (uint8_t b : payload) { fnv ^= b; fnv *= 1099511628211ull; }
+    if (fnv != payload_hash) return fail("payload hash mismatch");
+    adp_basis_.resize(static_cast<size_t>(rank) * static_cast<size_t>(dim));
+    adp_coeff_.resize(rank);
+    std::memcpy(adp_basis_.data(), payload.data(), static_cast<size_t>(4ull * rank * dim));
+    std::memcpy(adp_coeff_.data(), payload.data() + 4ull * rank * dim, static_cast<size_t>(4ull * rank));
+    for (float v : adp_basis_) if (!std::isfinite(v)) return fail("non-finite basis value");
+    for (float v : adp_coeff_) if (!std::isfinite(v)) return fail("non-finite coefficient");
+    adp_rank_ = rank; adp_dim_ = dim; adp_site_layer_ = site_layer; adp_dtype_ = dtype; adp_gate_ = gate;
+    adapter_loaded_ = true;
+    inj_dim_ = static_cast<int>(dim);
+    return true;
+}
+
+bool EngramExtension::compute_adapter_delta(int N, int HD, std::vector<float>& deltas, std::vector<uint8_t>& active) const {
+    if (!adapter_loaded_ || static_cast<uint32_t>(HD) != adp_dim_ || N <= 0) return false;
+    std::vector<float> row(static_cast<size_t>(HD), 0.0f);
+    bool nonzero = false, any_c = false;
+    for (uint32_t r = 0; r < adp_rank_; ++r) {
+        const float c = adp_gate_ * adp_coeff_[r];
+        if (c != 0.0f) any_c = true;
+    }
+    if (any_c) {
+        for (uint32_t r = 0; r < adp_rank_; ++r) {
+            const float c = adp_gate_ * adp_coeff_[r];
+            if (c == 0.0f) continue;
+            const float* b = adp_basis_.data() + static_cast<size_t>(r) * static_cast<size_t>(HD);
+            for (int d = 0; d < HD; ++d) row[d] += c * b[d];
+        }
+    }
+    for (int d = 0; d < HD; ++d) {
+        if (!std::isfinite(row[d])) return false;
+        if (row[d] != 0.0f) nonzero = true;
+    }
+    deltas.assign(static_cast<size_t>(N) * static_cast<size_t>(HD), 0.0f);
+    active.assign(static_cast<size_t>(N), 0);
+    if (!nonzero) return true;
+    for (int i = 0; i < N; ++i) {
+        std::memcpy(deltas.data() + static_cast<size_t>(i) * static_cast<size_t>(HD), row.data(), static_cast<size_t>(HD) * sizeof(float));
+        active[i] = 1;
+    }
+    return true;
+}
+
 bool EngramExtension::load_inject(const std::string& path, std::string& err) {
     inject_loaded_ = false; inject2_loaded_ = false; inj_buckets_ = 0; inj_dim_ = 0; inj_gate_ = 0.0f; inj_vec_.clear();
     if (path.empty()) return true;

@@ -39,6 +39,13 @@ public:
 
     bool load_inject(const std::string& path, std::string& err);
     bool load_inject2(const std::string& path, std::string& err);
+    // ORBXADP1: ordinary (key-independent) low-rank additive adapter control,
+    // same site/rank/parameter budget as ORBXINJ2 but no key lookup.
+    bool load_adapter(const std::string& path, std::string& err);
+    bool adapter_loaded() const { return adapter_loaded_; }
+    bool compute_adapter_delta(int N, int HD, std::vector<float>& deltas, std::vector<uint8_t>& active) const;
+    uint32_t adapter_site_layer() const { return adp_site_layer_; }
+    uint32_t adapter_rank() const { return adp_rank_; }
     bool inject_loaded() const { return inject_loaded_; }
     bool inject2_loaded() const { return inject2_loaded_; }
     int inject_dim() const { return inj_dim_; }
@@ -60,7 +67,7 @@ public:
     uint32_t inject2_site_slot() const { return inj2_site_slot_; }
     uint32_t inject2_rank() const { return inj2_rank_; }
     uint32_t inject2_key_len() const { return inj2_key_len_; }
-    bool enabled() const { return (loaded_ && mode_mask_ != 0) || inject_loaded_ || inject2_loaded_; }
+    bool enabled() const { return (loaded_ && mode_mask_ != 0) || inject_loaded_ || inject2_loaded_ || adapter_loaded_; }
     bool embed_active() const { return loaded_ && enabled() && (mode_mask_ & 1u) != 0 && embed_alpha_ != 0.0f; }
     bool logit_active() const { return loaded_ && enabled() && (mode_mask_ & 2u) != 0 && logit_alpha_ != 0.0f; }
     const std::string& path() const { return path_; }
@@ -161,6 +168,12 @@ private:
     mutable uint64_t c_logit_rows_ = 0, c_logit_hits_ = 0, c_logit_misses_ = 0, c_logit_modified_ = 0;
     mutable uint64_t c_logit_token_oob_ = 0;
     mutable uint64_t inj2_hits_ = 0, inj2_misses_ = 0, inj2_active_ = 0;
+    // ORBXADP1 ordinary adapter control
+    bool adapter_loaded_ = false;
+    uint32_t adp_rank_ = 0, adp_dim_ = 0, adp_site_layer_ = 0, adp_dtype_ = 0;
+    float adp_gate_ = 0.0f;
+    std::vector<float> adp_basis_;  // [rank * dim]
+    std::vector<float> adp_coeff_;  // [rank]
     mutable bool reported_ = false;
 };
 

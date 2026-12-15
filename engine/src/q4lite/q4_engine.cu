@@ -622,7 +622,7 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
         I.pre_rows.resize(I.ple_rows.size());
         I.hash.init(c.ngram, c.ngram_heads, c.ngram_vocab_base, c.V, c.ngram_seed, 0, c.eos_id);
     }
-    if (!opt.engram_bank.empty() || !opt.engram_inject.empty()) {
+    if (!opt.engram_bank.empty() || !opt.engram_inject.empty() || !opt.engram_adapter.empty()) {
         I.engram.reset(new EngramExtension);
         if (!opt.engram_bank.empty()) {
             if (!I.engram->load(opt.engram_bank, opt.engram_mode, opt.engram_embed_alpha, opt.engram_logit_alpha, err)) return false;
@@ -642,22 +642,37 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
                 }
             }
         }
+        if (!opt.engram_adapter.empty()) {
+            if (!opt.engram_inject.empty()) { err = "engram adapter: cannot combine --engram-adapter with --engram-inject"; return false; }
+            if (!I.engram->load_adapter(opt.engram_adapter, err)) return false;
+            if (I.engram->inject_dim() != static_cast<int>(c.hcD())) {
+                err = "engram adapter: dim " + std::to_string(I.engram->inject_dim()) + " != hidden hcD " + std::to_string(c.hcD());
+                return false;
+            }
+            if (I.engram->adapter_site_layer() >= static_cast<uint32_t>(c.n_layers)) {
+                err = "engram adapter: site_layer out of model range"; return false;
+            }
+            if (!m_->layers[I.engram->adapter_site_layer()].ple.present) {
+                err = "engram adapter: site_layer has no PLE block"; return false;
+            }
+        }
         if (I.engram->enabled()) {
             if (opt.slots > 1) { err = "engram extension: --parallel > 1 is not supported by this build"; return false; }
             if (I.engram->embed_active() && (!I.ple || !has_ple)) { err = "engram embed mode requires --ple-gguf and a model with PLE layers"; return false; }
-            if ((I.engram->inject_loaded() || I.engram->inject2_loaded()) && (!I.ple || !has_ple)) { err = "engram inject requires --ple-gguf and a model with PLE layers"; return false; }
+            if ((I.engram->inject_loaded() || I.engram->inject2_loaded() || I.engram->adapter_loaded()) && (!I.ple || !has_ple)) { err = "engram inject requires --ple-gguf and a model with PLE layers"; return false; }
             I.graphs = false;   // single generic forward path: the host engram hooks run exactly once per token
-            if (I.engram->inject_loaded() || I.engram->inject2_loaded()) {
+            if (I.engram->inject_loaded() || I.engram->inject2_loaded() || I.engram->adapter_loaded()) {
                 if (!dalloc(&I.d_inj, M * HD, "engram inject", err)) return false;
                 I.inj_host.resize(M * HD);
                 if (!dalloc(&I.d_inj_active, M, "engram inject active mask", err)) return false;
                 I.inj_active_host.resize(M);
             }
-            std::fprintf(stderr, "q4lite engram: bank loaded: %s entries=%u cap=%u mode=%d embed_alpha=%g logit_alpha=%g inject=%s buckets=%d gate=%g inj2=%d rank=%u key_len=%u%s\n",
+            std::fprintf(stderr, "q4lite engram: bank loaded: %s entries=%u cap=%u mode=%d embed_alpha=%g logit_alpha=%g inject=%s buckets=%d gate=%g inj2=%d rank=%u key_len=%u adapter=%d arank=%u%s\n",
                          opt.engram_bank.c_str(), I.engram->entries(), I.engram->table_cap(), I.engram->mode_mask(),
                          static_cast<double>(I.engram->embed_alpha()), static_cast<double>(I.engram->logit_alpha()),
                          opt.engram_inject.c_str(), I.engram->inject_buckets(), static_cast<double>(I.engram->inject_gate()),
                          I.engram->inject2_loaded() ? 1 : 0, I.engram->inject2_rank(), I.engram->inject2_key_len(),
+                         I.engram->adapter_loaded() ? 1 : 0, I.engram->adapter_rank(),
                          I.graphs ? "" : " (graphs off)");
         }
     }
@@ -1017,7 +1032,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     Impl& I = *p_;
     const Q4Cfg& c = m_->cfg;
     if (N < 1 || N > opt.max_tokens) { err = "forward: N must be 1.." + std::to_string(opt.max_tokens); return false; }
-    if (I.engram && (I.engram->inject_loaded() || I.engram->inject2_loaded()) &&
+    if (I.engram && (I.engram->inject_loaded() || I.engram->inject2_loaded() || I.engram->adapter_loaded()) &&
         (I.batch || I.seg || I.tree_req || I.win_req || I.spec_verify)) {
         err = "engram inject: unsupported path (batch/segment/tree/window/spec verify)"; return false;
     }
@@ -1849,16 +1864,20 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     };
     bool eng_inj_ok = true;
     auto engram_hidden_inject = [&](cudaStream_t st, int il) {
-        if (!I.engram || !(I.engram->inject_loaded() || I.engram->inject2_loaded()) || !ids || N <= 0) return;
+        if (!I.engram || !(I.engram->inject_loaded() || I.engram->inject2_loaded() || I.engram->adapter_loaded()) || !ids || N <= 0) return;
         if (I.engram->inject2_loaded() && static_cast<uint32_t>(il) != I.engram->inject2_site_layer()) return;
+        if (I.engram->adapter_loaded() && static_cast<uint32_t>(il) != I.engram->adapter_site_layer()) return;
         if (!I.d_inj) { err = "engram inject: device buffer missing"; eng_inj_ok = false; return; }
         if (N > static_cast<int>(opt.max_tokens)) { err = "engram inject: N exceeds max_tokens"; eng_inj_ok = false; return; }
         if (I.batch || I.seg || I.tree_req || I.win_req) { err = "engram inject: unsupported path (batch/seg/tree/window)"; eng_inj_ok = false; return; }
         const size_t total = static_cast<size_t>(N) * static_cast<size_t>(HD);
         const int threads = 256;
         const int blocks = static_cast<int>((total + threads - 1) / threads);
-        if (I.engram->inject2_loaded()) {
-            if (!I.engram->compute_hidden_inject2(I.engram_hist, ids, N, static_cast<int>(HD), I.inj_host, I.inj_active_host)) {
+        if (I.engram->inject2_loaded() || I.engram->adapter_loaded()) {
+            const bool okc = I.engram->adapter_loaded()
+                                 ? I.engram->compute_adapter_delta(N, static_cast<int>(HD), I.inj_host, I.inj_active_host)
+                                 : I.engram->compute_hidden_inject2(I.engram_hist, ids, N, static_cast<int>(HD), I.inj_host, I.inj_active_host);
+            if (!okc) {
                 err = "engram inject2: compute failed (non-finite delta or dimension mismatch)"; eng_inj_ok = false; return;
             }
             if (!cu_ok(cudaMemcpyAsync(I.d_inj, I.inj_host.data(), static_cast<size_t>(N) * HD * sizeof(float), cudaMemcpyHostToDevice, st), "engram inject2 delta H2D", err) ||
