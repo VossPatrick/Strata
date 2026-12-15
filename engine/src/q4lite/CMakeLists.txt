@@ -223,6 +223,10 @@ add_executable(q4_adelic_hosttest ${engine_root}/tests/q4_adelic_hosttest.cpp q4
 target_include_directories(q4_adelic_hosttest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME q4_adelic_hosttest COMMAND q4_adelic_hosttest)
 
+add_executable(q4_causal_hosttest ${engine_root}/tests/q4_causal_hosttest.cpp q4_adelic.cpp)
+target_include_directories(q4_causal_hosttest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME q4_causal_hosttest COMMAND q4_causal_hosttest)
+
 add_executable(q4_vision_prompt_test ${engine_root}/tests/q4lite/q4_vision_prompt_test.cpp)
 target_link_libraries(q4_vision_prompt_test PRIVATE q4lite_core)
 add_test(NAME q4_vision_prompt_test COMMAND q4_vision_prompt_test)

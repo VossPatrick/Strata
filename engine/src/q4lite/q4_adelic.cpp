@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <map>
+#include <iomanip>
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
@@ -469,6 +471,391 @@ std::string adelic_solve_text(const std::string& text, std::string& err) {
     } catch (const std::exception& e) {
         err = e.what();
         return std::string();
+    }
+}
+
+}  // namespace q4lite
+}  // namespace strata
+
+// ---------------- M2/A4 native causal visible-prefix affine parser ----------------
+namespace strata {
+namespace q4lite {
+
+typedef unsigned long long u64;
+static u64 c_mask(int w) { return (w >= 64) ? ~0ULL : ((1ULL << w) - 1ULL); }
+static u64 c_trim_val(u64 x, int w) { return x & c_mask(w); }
+
+struct CAff {
+    std::map<std::string, u64> co;
+    u64 c = 0;
+};
+struct CVar {
+    int width = 32;
+    CAff val;
+};
+
+static std::string c_trim(const std::string& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
+    return s.substr(a, b - a);
+}
+static bool c_is_ident_start(char ch) { return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == '_'; }
+static bool c_is_ident_char(char ch) { return c_is_ident_start(ch) || (ch >= '0' && ch <= '9'); }
+static std::vector<std::string> c_lex(const std::string& s) {
+    std::vector<std::string> out; size_t i = 0;
+    while (i < s.size()) {
+        char ch = s[i];
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') { ++i; continue; }
+        if (i + 1 < s.size() && s[i] == '<' && s[i + 1] == '<') { out.push_back("<<"); i += 2; continue; }
+        if (ch == '+' || ch == '-' || ch == '*' || ch == '(' || ch == ')' || ch == ';' || ch == '=') {
+            if (ch == '=' && i + 1 < s.size() && s[i + 1] == '=') { out.push_back("=="); i += 2; continue; }
+            out.push_back(std::string(1, ch)); ++i; continue;
+        }
+        if (ch >= '0' && ch <= '9') {
+            size_t j = i;
+            if (ch == '0' && i + 1 < s.size() && (s[i + 1] == 'x' || s[i + 1] == 'X')) { j = i + 2; while (j < s.size() && ((s[j] >= '0' && s[j] <= '9') || (s[j] >= 'a' && s[j] <= 'f') || (s[j] >= 'A' && s[j] <= 'F'))) ++j; }
+            else { while (j < s.size() && s[j] >= '0' && s[j] <= '9') ++j; }
+            while (j < s.size() && (s[j] == 'u' || s[j] == 'U' || s[j] == 'l' || s[j] == 'L')) ++j;
+            out.push_back(s.substr(i, j - i)); i = j; continue;
+        }
+        if (c_is_ident_start(ch)) {
+            size_t j = i + 1; while (j < s.size() && c_is_ident_char(s[j])) ++j;
+            out.push_back(s.substr(i, j - i)); i = j; continue;
+        }
+        throw std::runtime_error("unsupported_token");
+    }
+    return out;
+}
+static u64 c_parse_literal(const std::string& tok, int width) {
+    size_t n = tok.size();
+    while (n > 0 && (tok[n - 1] == 'u' || tok[n - 1] == 'U' || tok[n - 1] == 'l' || tok[n - 1] == 'L')) --n;
+    std::string d = tok.substr(0, n);
+    if (d.empty()) throw std::runtime_error("bad_literal");
+    int base = (d.size() > 2 && d[0] == '0' && (d[1] == 'x' || d[1] == 'X')) ? 16 : 10;
+    u64 v = 0;
+    try { v = std::stoull(d, nullptr, base); } catch (...) { throw std::runtime_error("literal_overflow"); }
+    if (width < 64 && v > c_mask(width)) throw std::runtime_error("literal_out_of_width");
+    return c_trim_val(v, width);
+}
+static CAff c_add(const CAff& a, const CAff& b, int width, int sign) {
+    u64 m = c_mask(width); CAff r; r.c = (a.c + (sign > 0 ? b.c : (0ULL - b.c))) & m;
+    r.co = a.co;
+    for (const auto& kv : b.co) {
+        u64 cur = r.co.count(kv.first) ? r.co[kv.first] : 0ULL;
+        u64 nv = (sign > 0) ? ((cur + kv.second) & m) : ((cur + (0ULL - kv.second)) & m);
+        if (nv) r.co[kv.first] = nv; else r.co.erase(kv.first);
+    }
+    return r;
+}
+static CAff c_scale(const CAff& a, u64 k, int width) {
+    u64 m = c_mask(width); CAff r; r.c = (a.c * k) & m;
+    for (const auto& kv : a.co) { u64 nv = (kv.second * k) & m; if (nv) r.co[kv.first] = nv; }
+    return r;
+}
+
+struct CExprParser {
+    std::vector<std::string> t; size_t i = 0; const std::map<std::string, CVar>& vars; const std::vector<std::string>& unknowns; int width;
+    CExprParser(const std::vector<std::string>& toks, const std::map<std::string, CVar>& v, const std::vector<std::string>& u, int w)
+        : t(toks), vars(v), unknowns(u), width(w) {}
+    std::string peek() const { return i < t.size() ? t[i] : std::string(); }
+    std::string take() { if (i >= t.size()) throw std::runtime_error("unexpected_end"); return t[i++]; }
+    CAff parse() { CAff e = shift(); if (i != t.size()) throw std::runtime_error("trailing_tokens"); return e; }
+    CAff shift() {
+        CAff a = add();
+        while (peek() == "<<") {
+            take(); CAff r = add();
+            if (!r.co.empty() || r.c >= (u64)width) throw std::runtime_error("shift_amount_must_be_literal");
+            u64 k = r.c; a = c_scale(a, (1ULL << k), width);
+        }
+        return a;
+    }
+    CAff add() {
+        CAff a = mul();
+        while (peek() == "+" || peek() == "-") { std::string op = take(); CAff b = mul(); a = c_add(a, b, width, op == "+" ? 1 : -1); }
+        return a;
+    }
+    CAff mul() {
+        CAff a = unary();
+        while (peek() == "*") {
+            take(); CAff b = unary();
+            if (!a.co.empty() && !b.co.empty()) throw std::runtime_error("nonlinear_variable_product");
+            if (b.co.empty() && !a.co.empty()) { a = c_scale(a, b.c, width); }
+            else if (a.co.empty() && b.co.empty()) { a = CAff(); a.c = (a.c * b.c) & c_mask(width); }
+            else { a = c_scale(b, a.c, width); }
+        }
+        return a;
+    }
+    CAff unary() {
+        std::string tok = peek();
+        if (tok == "-") { take(); CAff a = unary(); CAff z; return c_add(z, a, width, -1); }
+        if (tok == "(") { take(); CAff e = shift(); if (take() != ")") throw std::runtime_error("expected_rparen"); return e; }
+        if (tok.empty()) throw std::runtime_error("unexpected_end");
+        take();
+        if ((tok[0] >= '0' && tok[0] <= '9')) { CAff r; r.c = c_parse_literal(tok, width); return r; }
+        if (!c_is_ident_start(tok[0])) throw std::runtime_error("unsupported_expr_token");
+        auto it = vars.find(tok);
+        if (it == vars.end()) throw std::runtime_error("undeclared_variable");
+        if (it->second.width != width) throw std::runtime_error("width_mismatch");
+        return it->second.val;
+    }
+};
+
+static std::string c_aff_str(const CAff& a) {
+    std::ostringstream os; bool first = true;
+    for (const auto& kv : a.co) {
+        if (!first) { os << " + "; } first = false;
+        if (kv.second == 1ULL) os << kv.first; else os << kv.second << "*" << kv.first;
+    }
+    if (a.c != 0 || first) { if (!first) os << " + "; os << a.c; }
+    return os.str();
+}
+
+static void c_fnv_update(u64& h, const std::string& s) {
+    for (unsigned char ch : s) { h ^= (u64)ch; h *= 1099511628211ULL; }
+}
+static std::string c_hex64(u64 v) { std::ostringstream os; os << std::hex << std::setw(16) << std::setfill('0') << v; return os.str(); }
+static u64 c_bn_to_u64(const BigNat& x) {
+    if (x.d.size() > 2) throw std::runtime_error("value_exceeds_64bit");
+    u64 v = x.d.empty() ? 0ULL : (u64)x.d[0];
+    if (x.d.size() > 1) v |= ((u64)x.d[1]) << 32;
+    return v;
+}
+
+struct CConstraint { int width; std::map<std::string, u64> coeff; u64 rhs; int source_line; };
+
+std::string causal_solve_text(const std::string& text, std::string& err) {
+    try {
+        std::vector<std::string> lines; {
+            std::istringstream is(text); std::string ln;
+            while (std::getline(is, ln)) { if (!ln.empty() && ln.back() == '\r') ln.pop_back(); lines.push_back(ln); }
+        }
+        std::map<std::string, CVar> vars;
+        std::vector<std::string> unknowns;
+        std::vector<CConstraint> constraints;
+        std::ostringstream trace; trace << "[";
+        u64 prefix_hash = 1469598103934665603ULL;
+        int stepno = 0; bool first_step = true;
+        for (size_t li = 0; li < lines.size(); ++li) {
+            std::string line = c_trim(lines[li]);
+            c_fnv_update(prefix_hash, lines[li]); c_fnv_update(prefix_hash, "\n");
+            if (line.empty() || (line.size() >= 2 && line[0] == '/' && line[1] == '/')) continue;
+            ++stepno;
+            if (!first_step) { trace << ","; } first_step = false;
+            trace << "{\"step\":" << stepno << ",\"visible_line\":\"\"";
+            trace << ",\"visible_prefix_fnv1a64\":\"" << c_hex64(prefix_hash) << "\"";
+            bool abstained = false; std::string abstain_reason;
+            try {
+                if (line.rfind("assert(", 0) == 0 && line.size() >= 10 && line.substr(line.size() - 2) == ");") {
+                    std::string body = c_trim(line.substr(7, line.size() - 9));
+                    size_t eq = body.find("==");
+                    if (eq == std::string::npos || body.find("==", eq + 2) != std::string::npos) throw std::runtime_error("assert_needs_one_equality");
+                    std::string lhs_s = c_trim(body.substr(0, eq)), rhs_s = c_trim(body.substr(eq + 2));
+                    std::vector<std::string> toksL = c_lex(lhs_s), toksR = c_lex(rhs_s);
+                    int w = -1;
+                    auto collect = [&](const std::vector<std::string>& toks) {
+                        for (const auto& tk : toks) if (c_is_ident_start(tk[0]) && vars.count(tk)) {
+                            if (w < 0) w = vars[tk].width; else if (vars[tk].width != w) throw std::runtime_error("assert_width_mismatch");
+                        }
+                    };
+                    collect(toksL); collect(toksR);
+                    if (w < 0) throw std::runtime_error("assert_without_bounded_variable");
+                    CAff lhs = CExprParser(toksL, vars, unknowns, w).parse();
+                    CAff rhs = CExprParser(toksR, vars, unknowns, w).parse();
+                    CAff diff = c_add(lhs, rhs, w, -1);
+                    for (const auto& c : constraints) if (c.width != w) throw std::runtime_error("multi_width_constraints");
+                    CConstraint cc; cc.width = w; cc.coeff = diff.co; cc.rhs = (0ULL - diff.c) & c_mask(w); cc.source_line = stepno;
+                    constraints.push_back(cc);
+                } else {
+                    std::string rest = line;
+                    if (rest.rfind("const ", 0) == 0) rest = c_trim(rest.substr(6));
+                    if (rest.rfind("uint", 0) == 0) {
+                        size_t p = 4; size_t q = p; while (q < rest.size() && rest[q] >= '0' && rest[q] <= '9') ++q;
+                        if (q == p || rest.substr(q, 2) != "_t") throw std::runtime_error("unsupported_type");
+                        int w = std::atoi(rest.substr(p, q - p).c_str());
+                        if (w != 8 && w != 16 && w != 32 && w != 64) throw std::runtime_error("unsupported_width");
+                        size_t r = q + 2; while (r < rest.size() && (rest[r] == ' ' || rest[r] == '\t')) ++r;
+                        size_t a = r; while (r < rest.size() && c_is_ident_char(rest[r])) ++r;
+                        if (r == a) throw std::runtime_error("missing_name");
+                        std::string name = rest.substr(a, r - a);
+                        while (r < rest.size() && (rest[r] == ' ' || rest[r] == '\t')) ++r;
+                        if (vars.count(name)) throw std::runtime_error("redeclaration");
+                        if (r < rest.size() && rest[r] == ';') {
+                            if (c_trim(rest.substr(r + 1)) != "") throw std::runtime_error("trailing_after_decl");
+                            CVar v; v.width = w; v.val.co[name] = 1ULL; v.val.c = 0;
+                            vars[name] = v; unknowns.push_back(name);
+                        } else if (r < rest.size() && rest[r] == '=') {
+                            std::string es = c_trim(rest.substr(r + 1));
+                            if (es.empty() || es.back() != ';') throw std::runtime_error("missing_semicolon");
+                            es.pop_back();
+                            if (es.find(';') != std::string::npos) throw std::runtime_error("unsupported_statement");
+                            CAff e = CExprParser(c_lex(es), vars, unknowns, w).parse();
+                            CVar v; v.width = w; v.val = e; vars[name] = v;
+                        } else throw std::runtime_error("unsupported_decl_syntax");
+                    } else {
+                        // assignment name = expr;
+                        size_t eqpos = rest.find('=');
+                        if (eqpos == std::string::npos) throw std::runtime_error("unsupported_statement");
+                        std::string lhs = c_trim(rest.substr(0, eqpos));
+                        if (lhs.empty() || !c_is_ident_start(lhs[0])) throw std::runtime_error("unsupported_statement");
+                        for (char ch : lhs) if (!c_is_ident_char(ch)) throw std::runtime_error("unsupported_statement");
+                        if (!vars.count(lhs)) throw std::runtime_error("assignment_undeclared");
+                        std::string es = c_trim(rest.substr(eqpos + 1));
+                        if (es.empty() || es.back() != ';') throw std::runtime_error("missing_semicolon");
+                        es.pop_back();
+                        int w = vars[lhs].width;
+                        CAff e = CExprParser(c_lex(es), vars, unknowns, w).parse();
+                        vars[lhs].val = e;
+                    }
+                }
+            } catch (const std::exception& e) {
+                abstained = true; abstain_reason = e.what();
+            }
+            if (abstained) {
+                trace << ",\"status\":\"ABSTAIN\",\"abstain_reason\":\"" << abstain_reason << "\",\"facts\":[],\"layer\":null,\"site\":null,\"gate\":null,\"active_rows\":0,\"injection\":false}";
+                continue;
+            }
+            // constraints snapshot + native A0 solve if present
+            trace << ",\"constraints\":[";
+            for (size_t ci = 0; ci < constraints.size(); ++ci) {
+                if (ci) { trace << ","; }
+                trace << "{\"width\":" << constraints[ci].width << ",\"rhs\":\"" << constraints[ci].rhs << "\",\"coeffs\":{";
+                bool f2 = true;
+                for (const auto& kv : constraints[ci].coeff) { if (!f2) { trace << ","; } f2 = false; trace << "\"" << kv.first << "\":\"" << kv.second << "\""; }
+                trace << "}}";
+            }
+            trace << "]";
+            bool cert_ok = false; bool consistent = false; std::string count_s = "0", kcount_s = "1";
+            std::vector<u64> witness; std::vector<std::vector<u64>> sols; bool have_sols = false;
+            std::vector<std::pair<u64, std::vector<u64>>> ngen;
+            int cw = constraints.empty() ? 32 : constraints[0].width;
+            if (!constraints.empty()) {
+                cw = constraints[0].width;
+                for (const auto& c : constraints) if (c.width != cw) throw std::runtime_error("multi_width_constraints");
+                Mat A(size_t(constraints.size()), Vec(unknowns.size(), BigNat()));
+                Vec rhs(unknowns.size(), BigNat());
+                rhs.assign(constraints.size(), BigNat());
+                for (size_t r = 0; r < constraints.size(); ++r) {
+                    for (size_t j = 0; j < unknowns.size(); ++j) {
+                        auto it = constraints[r].coeff.find(unknowns[j]);
+                        A[r][j] = BigNat(it == constraints[r].coeff.end() ? 0ULL : it->second);
+                    }
+                    rhs[r] = BigNat(constraints[r].rhs);
+                }
+                Cert s = solve(A, rhs, 2, cw);
+                cert_ok = verify(A, rhs, 2, cw, s);
+                if (!cert_ok) throw std::runtime_error("native_a0_certificate_unverified");
+                consistent = s.consistent; count_s = s.count.str(); kcount_s = s.kernelCount.str();
+                if (s.hasWitness) { for (const auto& b : s.witness) witness.push_back(c_bn_to_u64(b)); }
+                for (const auto& g : s.gens) {
+                    u64 ord = c_bn_to_u64(g.order); std::vector<u64> gv;
+                    for (const auto& b : g.vec) gv.push_back(c_bn_to_u64(b));
+                    ngen.push_back(std::make_pair(ord, gv));
+                }
+                // enumerate small solution fibers <= 64
+                bool small = consistent;
+                u64 total = 1;
+                if (small) {
+                    for (const auto& ng : ngen) { if (ng.first == 0 || total > 64 / ng.first) { small = false; break; } total *= ng.first; }
+                    if (total > 64) small = false;
+                }
+                if (small) {
+                    have_sols = true;
+                    sols.push_back(witness);
+                    for (const auto& ng : ngen) {
+                        std::vector<std::vector<u64>> next;
+                        for (const auto& base : sols) {
+                            for (u64 t = 0; t < ng.first; ++t) {
+                                std::vector<u64> x = base;
+                                for (size_t j = 0; j < x.size(); ++j) x[j] = (x[j] + t * ng.second[j]) & c_mask(cw);
+                                next.push_back(x);
+                            }
+                        }
+                        sols.swap(next);
+                    }
+                }
+            }
+            // facts JSON
+            trace << ",\"facts\":[";
+            bool firstf = true;
+            for (const auto& kv : vars) {
+                const std::string& vn = kv.first; const CVar& cv = kv.second; int vw = cv.width; u64 vm = c_mask(vw);
+                bool known = false; bool has_val = false; u64 value = 0; std::vector<u64> fiber;
+                if (constraints.empty()) {
+                    if (cv.val.co.empty()) { known = true; has_val = true; value = cv.val.c & vm; }
+                } else if (!consistent) {
+                    known = false;
+                } else if (have_sols) {
+                    for (const auto& sol : sols) {
+                        u64 val = cv.val.c & vm;
+                        for (const auto& co : cv.val.co) {
+                            size_t idx = 0; while (idx < unknowns.size() && unknowns[idx] != co.first) ++idx;
+                            u64 ux = idx < unknowns.size() ? sol[idx] : 0ULL;
+                            val = (val + co.second * ux) & vm;
+                        }
+                        fiber.push_back(val);
+                    }
+                    std::sort(fiber.begin(), fiber.end()); fiber.erase(std::unique(fiber.begin(), fiber.end()), fiber.end());
+                    if (fiber.size() == 1) { known = true; has_val = true; value = fiber[0]; }
+                } else {
+                    // large fiber: stability via kernel generators
+                    bool stable = true;
+                    for (const auto& ng : ngen) {
+                        if (ng.first <= 1) continue;
+                        u64 delta = 0;
+                        for (const auto& co : cv.val.co) {
+                            size_t idx = 0; while (idx < unknowns.size() && unknowns[idx] != co.first) ++idx;
+                            if (idx < unknowns.size()) delta = (delta + co.second * ng.second[idx]) & vm;
+                        }
+                        if (delta != 0) { stable = false; break; }
+                    }
+                    if (stable) {
+                        u64 val = cv.val.c & vm;
+                        for (const auto& co : cv.val.co) {
+                            size_t idx = 0; while (idx < unknowns.size() && unknowns[idx] != co.first) ++idx;
+                            if (idx < unknowns.size()) val = (val + co.second * witness[idx]) & vm;
+                        }
+                        known = true; has_val = true; value = val;
+                    }
+                }
+                if (!firstf) { trace << ","; } firstf = false;
+                trace << "{\"var\":\"" << vn << "\",\"width\":" << vw << ",\"affine\":\"" << c_aff_str(cv.val) << "\",\"known\":" << (known ? "true" : "false");
+                if (has_val) trace << ",\"value\":\"" << value << "\"";
+                else trace << ",\"value\":null";
+                if (have_sols && !fiber.empty()) {
+                    trace << ",\"fiber_values\":["; for (size_t i = 0; i < fiber.size(); ++i) { if (i) { trace << ","; } trace << "\"" << fiber[i] << "\""; } trace << "]";
+                    u64 bits = 0;
+                    for (int b = 0; b < vw; ++b) {
+                        bool same = true; unsigned b0 = (unsigned)((fiber[0] >> b) & 1ULL);
+                        for (size_t i = 1; i < fiber.size(); ++i) if ((unsigned)((fiber[i] >> b) & 1ULL) != b0) { same = false; break; }
+                        if (same) bits |= (1ULL << b);
+                    }
+                    trace << ",\"known_bits_mask\":\"" << bits << "\"";
+                } else trace << ",\"fiber_values\":null";
+                trace << "}";
+            }
+            trace << "]";
+            if (constraints.empty()) trace << ",\"status\":\"NO_CONSTRAINTS\"";
+            else {
+                trace << ",\"status\":\"" << (consistent ? "CONSTRAINTS_SOLVED" : "CONSTRAINTS_INCONSISTENT") << "\"";
+                trace << ",\"native_a0\":{\"called\":true,\"p\":2,\"b\":" << cw << ",\"r\":" << constraints.size() << ",\"c\":" << unknowns.size()
+                      << ",\"consistent\":" << (consistent ? "true" : "false") << ",\"count\":\"" << count_s << "\",\"kernelCount\":\"" << kcount_s
+                      << "\",\"verified\":" << (cert_ok ? "true" : "false") << ",\"witness\":[";
+                for (size_t i = 0; i < witness.size(); ++i) { if (i) { trace << ","; } trace << "\"" << witness[i] << "\""; }
+                trace << "],\"kernel_generators\":[";
+                for (size_t i = 0; i < ngen.size(); ++i) {
+                    if (i) { trace << ","; } trace << "{\"order\":\"" << ngen[i].first << "\",\"vector\":[";
+                    for (size_t j = 0; j < ngen[i].second.size(); ++j) { if (j) { trace << ","; } trace << "\"" << ngen[i].second[j] << "\""; }
+                    trace << "]}";
+                }
+                trace << "]}";
+            }
+            trace << ",\"layer\":null,\"site\":null,\"gate\":null,\"active_rows\":0,\"injection\":false}";
+        }
+        trace << "]";
+        err.clear(); return trace.str();
+    } catch (const std::exception& e) {
+        err = e.what(); return std::string();
     }
 }
 
