@@ -669,6 +669,12 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
             }
             if (!I.engram->load_proof_ledger(opt.engram_proof_ledger, err)) return false;
         }
+        if (!opt.engram_experience_ledger.empty()) {
+            if (!I.engram->inject2_loaded()) {
+                err = "engram experience-ledger requires --engram-inject with an ORBXINJ2 bank"; return false;
+            }
+            if (!I.engram->load_experience_ledger(opt.engram_experience_ledger, err)) return false;
+        }
         if (opt.engram_inject_graph && !opt.engram_inject_gpu) {
             err = "engram inject-graph requires --engram-inject-gpu"; return false;
         }
@@ -716,7 +722,7 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
                 if (!dalloc(&I.d_inj_active, M, "engram inject active mask", err)) return false;
                 I.inj_active_host.resize(M);
             }
-            std::fprintf(stderr, "q4lite engram: bank loaded: %s entries=%u cap=%u mode=%d embed_alpha=%g logit_alpha=%g inject=%s buckets=%d gate=%g inj2=%d rank=%u key_len=%u adapter=%d arank=%u proof_ledger=%d proof_facts=%u proof_admits=%u inject_gpu=%d%s\n",
+            std::fprintf(stderr, "q4lite engram: bank loaded: %s entries=%u cap=%u mode=%d embed_alpha=%g logit_alpha=%g inject=%s buckets=%d gate=%g inj2=%d rank=%u key_len=%u adapter=%d arank=%u proof_ledger=%d proof_facts=%u proof_admits=%u inject_gpu=%d experience=%d exp_records=%u exp_threshold=%g%s\n",
                          opt.engram_bank.c_str(), I.engram->entries(), I.engram->table_cap(), I.engram->mode_mask(),
                          static_cast<double>(I.engram->embed_alpha()), static_cast<double>(I.engram->logit_alpha()),
                          opt.engram_inject.c_str(), I.engram->inject_buckets(), static_cast<double>(I.engram->inject_gate()),
@@ -724,6 +730,8 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
                          I.engram->adapter_loaded() ? 1 : 0, I.engram->adapter_rank(),
                          I.engram->proof_ledger_loaded() ? 1 : 0, I.engram->proof_fact_count(), I.engram->proof_admit_count(),
                          opt.engram_inject_gpu ? 1 : 0,
+                         I.engram->experience_loaded() ? 1 : 0, I.engram->experience_record_count(),
+                         static_cast<double>(I.engram->experience_threshold()),
                          I.graphs ? "" : " (graphs off)");
         }
     }

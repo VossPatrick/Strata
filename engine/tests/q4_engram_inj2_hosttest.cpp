@@ -238,6 +238,25 @@ int main(int argc, char** argv) {
         check(ez.inject2_hits() == 1 && ez.inject2_misses() == 2 && ez.inject2_active_rows() == 0, "gpu path: zero gate counters");
     }
 
+    // 9. Q07 ORBXEXP1 native experience/utility gate
+    {
+        EngramExtension e; std::string er;
+        check(e.load_inject((dir + "/valid.inj2").c_str(), er), "experience gate: bank loads");
+        check(e.load_experience_ledger((dir + "/valid.exp").c_str(), er), "experience gate: valid validation-only ledger accepted");
+        check(e.experience_loaded() && e.experience_record_count() == 3 && std::fabs(e.experience_threshold() - 0.9f) < 1e-6f,
+              "experience gate: counts/threshold recomputed");
+        const char* badexp[] = {"bad_threshold.exp", "unverified.exp", "final_test.exp", "bad_identity.exp",
+                                "bad_magic.exp", "truncated.exp", "trailing.exp", "lowconf.exp"};
+        for (const char* name : badexp) {
+            EngramExtension e2; std::string er2;
+            check(e2.load_inject((dir + "/valid.inj2").c_str(), er2), (std::string("experience gate: bank load for ") + name).c_str());
+            bool ok = e2.load_experience_ledger((dir + "/" + name).c_str(), er2);
+            check(!ok && !e2.experience_loaded() && !er2.empty(), (std::string("experience gate: reject ") + name).c_str());
+        }
+        EngramExtension e3; std::string er3;
+        check(!e3.load_experience_ledger((dir + "/valid.exp").c_str(), er3) && !er3.empty(), "experience gate: requires ORBXINJ2 bank");
+    }
+
     std::printf("SUMMARY failures=%d\n", g_fail);
     return g_fail == 0 ? 0 : 1;
 }

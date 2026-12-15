@@ -47,6 +47,14 @@ public:
     bool proof_ledger_loaded() const { return proof_ledger_loaded_; }
     uint32_t proof_fact_count() const { return proof_fact_count_; }
     uint32_t proof_admit_count() const { return proof_admit_count_; }
+    // Q07 ORBXEXP1 native experience ledger + validation-only utility gate for ORBXINJ2.
+    // Verifies identity hashes, independent receipts, recomputes the best validation-only
+    // threshold under the risk cap, rejects final-test auto-admission, and requires every
+    // ORBXINJ2 entry to have an admitted experience record with confidence >= threshold.
+    bool load_experience_ledger(const std::string& path, std::string& err);
+    bool experience_loaded() const { return experience_loaded_; }
+    uint32_t experience_record_count() const { return exp_record_count_; }
+    float experience_threshold() const { return exp_threshold_; }
     // ORBXADP1: ordinary (key-independent) low-rank additive adapter control,
     // same site/rank/parameter budget as ORBXINJ2 but no key lookup.
     bool load_adapter(const std::string& path, std::string& err);
@@ -194,6 +202,9 @@ private:
     uint64_t proof_scope_ = 0;
     uint32_t proof_fact_count_ = 0, proof_admit_count_ = 0;
     std::vector<ProofAdmit> proof_admits_;
+    bool experience_loaded_ = false;
+    uint32_t exp_record_count_ = 0;
+    float exp_threshold_ = 0.0f;
     // ORBXADP1 ordinary adapter control
     bool adapter_loaded_ = false;
     uint32_t adp_rank_ = 0, adp_dim_ = 0, adp_site_layer_ = 0, adp_dtype_ = 0;

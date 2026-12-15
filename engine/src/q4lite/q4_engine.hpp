@@ -56,6 +56,7 @@ struct EngineOptions {
     std::string engram_proof_ledger; // --engram-proof-ledger PATH (ORBXPROOF1 native admission gate for ORBXINJ2)
     bool engram_inject_gpu = false;  // --engram-inject-gpu: device-resident basis/coeff low-rank kernel (ORBXINJ2)
     bool engram_inject_graph = false; // --engram-inject-graph: CUDA graph capture/replay per N for the GPU injection kernel
+    std::string engram_experience_ledger; // --engram-experience-ledger PATH (ORBXEXP1 Q07 utility/experience gate)
     std::string engram_mode;       // --engram-mode off|embed|logit|hybrid (empty = header)
     float engram_embed_alpha = -1.0f;   // --engram-embed-alpha F (-1 = header)
     float engram_logit_alpha = -1.0f;   // --engram-logit-alpha F (-1 = header)

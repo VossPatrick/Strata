@@ -503,6 +503,103 @@ bool EngramExtension::load_proof_ledger(const std::string& path, std::string& er
     return true;
 }
 
+bool EngramExtension::load_experience_ledger(const std::string& path, std::string& err) {
+    experience_loaded_ = false; exp_record_count_ = 0; exp_threshold_ = 0.0f;
+    auto fail = [&](const std::string& msg) { err = "engram experience-ledger: " + msg + " in " + path; return false; };
+    if (!inject2_loaded_) return fail("requires a loaded ORBXINJ2 bank");
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return fail("cannot open");
+    if (std::fseek(f, 0, SEEK_END) != 0) { std::fclose(f); return fail("seek failed"); }
+    const long sz = std::ftell(f);
+    if (sz < 92 || sz > (512L << 20)) { std::fclose(f); return fail("bad file size"); }
+    if (std::fseek(f, 0, SEEK_SET) != 0) { std::fclose(f); return fail("seek failed"); }
+    std::vector<uint8_t> buf(static_cast<size_t>(sz));
+    if (std::fread(buf.data(), 1, buf.size(), f) != buf.size()) { std::fclose(f); return fail("short read"); }
+    std::fclose(f);
+    if (std::memcmp(buf.data(), "ORBXEXP1", 8) != 0) return fail("bad magic");
+    const uint8_t* p = buf.data() + 8; const uint8_t* end = buf.data() + buf.size();
+    auto rd32 = [&](uint32_t& v) -> bool { if (end - p < 4) return false; std::memcpy(&v, p, 4); p += 4; return true; };
+    auto rdf32 = [&](float& v) -> bool { if (end - p < 4) return false; std::memcpy(&v, p, 4); p += 4; return true; };
+    auto rd64 = [&](uint64_t& v) -> bool { if (end - p < 8) return false; std::memcpy(&v, p, 8); p += 8; return true; };
+    uint32_t version = 0, header_bytes = 0, n_records = 0, flags = 0, res0 = 0, n_sel = 0, res2 = 0;
+    float threshold = 0.0f, risk_cap = 0.0f, sel_gain = 0.0f, sel_harm = 0.0f;
+    uint64_t scope = 0, mh = 0, ph = 0, th = 0, payload_hash = 0;
+    bool ok = rd32(version) && rd32(header_bytes) && rd32(n_records) && rd32(flags) && rd32(res0) &&
+              rdf32(threshold) && rdf32(risk_cap) && rdf32(sel_gain) && rdf32(sel_harm) &&
+              rd32(n_sel) && rd32(res2) && rd64(scope) && rd64(mh) && rd64(ph) && rd64(th) && rd64(payload_hash);
+    if (!ok) return fail("truncated header");
+    if (version != 1 || header_bytes != 92 || flags != 0 || res0 != 0 || res2 != 0) return fail("bad version/header/reserved");
+    if (n_records < 1 || n_records > 1000000u) return fail("n_records out of range");
+    if (!std::isfinite(threshold) || !std::isfinite(risk_cap) || risk_cap < 0.0f || risk_cap > 1.0f ||
+        !std::isfinite(sel_gain) || !std::isfinite(sel_harm)) return fail("bad calibration header values");
+    if (scope != inj2_scope_) return fail("scope does not match ORBXINJ2 bank");
+    if (mh != inj2_model_hash_ || ph != inj2_ple_hash_ || th != inj2_tokenizer_hash_)
+        return fail("model/PLE/tokenizer identity hash mismatch");
+    const uint64_t rec_size = 60ull, payload_bytes = rec_size * n_records;
+    if (static_cast<uint64_t>(end - p) != payload_bytes) return fail("payload length mismatch");
+    uint64_t fnv = 14695981039346656037ull;
+    for (const uint8_t* q = p; q < end; ++q) { fnv ^= *q; fnv *= 1099511628211ull; }
+    if (fnv != payload_hash) return fail("payload hash mismatch");
+    struct Rec { uint64_t provenance; uint32_t schema, key_len; uint32_t tokens[8]; float confidence, gain; uint8_t harm, split, verifier, rflags; };
+    std::vector<Rec> recs(n_records);
+    for (uint32_t i = 0; i < n_records; ++i) {
+        Rec& r = recs[i];
+        ok = rd64(r.provenance) && rd32(r.schema) && rd32(r.key_len);
+        for (int k = 0; k < 8; ++k) ok = ok && rd32(r.tokens[k]);
+        ok = ok && rdf32(r.confidence) && rdf32(r.gain);
+        if (!ok || end - p < 4) return fail("truncated record");
+        r.harm = *p++; r.split = *p++; r.verifier = *p++; r.rflags = *p++;
+        if (r.provenance == 0 || r.key_len < 1 || r.key_len > 8) return fail("invalid record header");
+        for (int k = static_cast<int>(r.key_len); k < 8; ++k) if (r.tokens[k] != 0) return fail("non-zero token padding");
+        for (uint32_t k = 0; k < r.key_len; ++k) if (static_cast<int32_t>(r.tokens[k]) < 0) return fail("negative token");
+        if (!std::isfinite(r.confidence) || !std::isfinite(r.gain) || r.confidence < 0.0f || r.confidence > 1.0f)
+            return fail("invalid confidence/gain");
+        if (r.harm > 1 || r.split > 2 || r.verifier > 1 || r.rflags != 0) return fail("invalid record enum/flags");
+        if (r.verifier != 1) return fail("unverified experience record rejected");
+        if (r.split == 2 && (r.rflags & 1u)) return fail("final-test auto-admission forbidden");
+        if (r.split == 2) return fail("test-split record in native admission ledger rejected");
+        for (uint32_t j = 0; j < i; ++j) {
+            const Rec& orec = recs[j];
+            if (orec.provenance == r.provenance && orec.schema == r.schema && orec.key_len == r.key_len &&
+                std::memcmp(orec.tokens, r.tokens, r.key_len * 4) == 0) return fail("duplicate experience record");
+        }
+    }
+    // Independently recompute the best validation-only threshold under the risk cap.
+    std::vector<float> ths; ths.push_back(0.0f);
+    for (const auto& r : recs) if (r.split == 1) ths.push_back(r.confidence);
+    std::sort(ths.begin(), ths.end()); ths.erase(std::unique(ths.begin(), ths.end()), ths.end());
+    bool have = false; float best_th = 0.0f, best_gain = 0.0f; uint32_t best_n = 0; float best_harm = 0.0f;
+    for (float thv : ths) {
+        double gsum = 0.0; uint32_t cnt = 0, harms = 0;
+        for (const auto& r : recs) if (r.split == 1 && r.confidence >= thv) { gsum += r.gain; ++cnt; harms += r.harm; }
+        if (cnt == 0) continue;
+        const double mg = gsum / cnt, hr = static_cast<double>(harms) / cnt;
+        if (mg > 0.0 && hr <= risk_cap) {
+            if (!have || thv > best_th + 1e-6f || (std::fabs(thv - best_th) <= 1e-6f && mg > best_gain)) {
+                have = true; best_th = thv; best_gain = static_cast<float>(mg); best_n = cnt; best_harm = static_cast<float>(hr);
+            }
+        }
+    }
+    if (!have) return fail("no validation-only threshold satisfies risk cap and positive gain");
+    if (std::fabs(threshold - best_th) > 1e-5f || std::fabs(sel_gain - best_gain) > 1e-4f ||
+        std::fabs(sel_harm - best_harm) > 1e-4f || n_sel != best_n)
+        return fail("threshold calibration mismatch against validation-only recomputation");
+    // Gate every ORBXINJ2 entry: matching verified experience record, confidence >= threshold, harm == 0.
+    for (const auto& e : inj2_entries_) {
+        const Rec* hit = nullptr;
+        for (const auto& r : recs) {
+            if (r.provenance == e.provenance && r.schema == e.schema && r.key_len == inj2_key_len_ &&
+                std::memcmp(r.tokens, e.tokens, inj2_key_len_ * 4) == 0) { hit = &r; break; }
+        }
+        if (!hit) return fail("bank entry not present in experience ledger");
+        if (hit->split == 2) return fail("test-split entry cannot be admitted");
+        if (hit->harm != 0) return fail("harmful experience entry rejected by utility gate");
+        if (hit->confidence < best_th - 1e-6f) return fail("entry confidence below calibrated utility threshold");
+    }
+    exp_record_count_ = n_records; exp_threshold_ = best_th; experience_loaded_ = true;
+    return true;
+}
+
 bool EngramExtension::compute_hidden_inject2(const int32_t hist8[8], const int32_t* ids, int N, int HD,
                                              std::vector<float>& deltas, std::vector<uint8_t>& active) const {
     if (!inject2_loaded_ || static_cast<uint32_t>(HD) != inj2_dim_ || N <= 0 || !ids) return false;
