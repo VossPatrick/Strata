@@ -167,6 +167,33 @@ int main(int argc, char** argv) {
         }
     }
 
+    // 7. ORBXPROOF1 native proof-ledger gate for ORBXINJ2
+    {
+        EngramExtension e; std::string er;
+        check(e.load_inject((dir + "/valid.inj2").c_str(), er), "proof gate: valid bank loads");
+        check(e.load_proof_ledger((dir + "/valid.proof").c_str(), er), "proof gate: valid ledger verifies/admits");
+        check(e.proof_ledger_loaded() && e.proof_fact_count() == 2 && e.proof_admit_count() == 2, "proof gate: counts");
+        check(e.proof_ledger_loaded() && e.inject2_loaded() && e.load_proof_ledger((dir + "/valid.proof").c_str(), er), "proof gate: repeat load ok");
+        const char* badp[] = {"forged_value.proof", "conflict_paths.proof", "tampered_leaf.proof", "duplicate_fact.proof",
+                              "bad_magic.proof", "bad_version.proof", "truncated.proof", "trailing.proof"};
+        for (const char* name : badp) {
+            EngramExtension e2; std::string er2;
+            check(e2.load_inject((dir + "/valid.inj2").c_str(), er2), (std::string("proof gate: bank load for ") + name).c_str());
+            bool ok = e2.load_proof_ledger((dir + "/" + name).c_str(), er2);
+            check(!ok && !e2.proof_ledger_loaded() && !er2.empty(), (std::string("proof gate: reject ") + name).c_str());
+        }
+        // valid ledger rejects a bank containing an unadmitted entry or wrong provenance/key
+        for (const char* bank : {"valid_extra.inj2", "valid_wrongprov.inj2"}) {
+            EngramExtension e3; std::string er3;
+            check(e3.load_inject((dir + "/" + bank).c_str(), er3), (std::string("proof gate: load ") + bank).c_str());
+            bool ok = e3.load_proof_ledger((dir + "/valid.proof").c_str(), er3);
+            check(!ok && !e3.proof_ledger_loaded() && !er3.empty(), (std::string("proof gate: ledger rejects ") + bank).c_str());
+        }
+        // ledger without ORBXINJ2 bank must fail explicitly
+        EngramExtension e4; std::string er4;
+        check(!e4.load_proof_ledger((dir + "/valid.proof").c_str(), er4) && !er4.empty(), "proof gate: rejects without ORBXINJ2 bank");
+    }
+
     std::printf("SUMMARY failures=%d\n", g_fail);
     return g_fail == 0 ? 0 : 1;
 }

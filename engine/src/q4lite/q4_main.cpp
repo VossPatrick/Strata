@@ -119,7 +119,7 @@ struct Opts {
     int kv_init_cells = 8192;           // --kv-init-cells N: KV cells mapped at start with --elastic
     int ring_slots = 0;                 // --ring-slots N: slots of the SSD tier's pinned ring (default 1024)
     std::string ple_io = "auto";         // --ple-io auto|direct|ram|mmap: the PLE (engram) table. auto: locked in RAM when it fits the RAM left after the experts, else read from the drive; direct: always the drive; ram: always RAM
-    std::string engram_bank, engram_inject, engram_adapter, engram_mode; // --engram-bank PATH --engram-inject PATH --engram-adapter PATH --engram-mode off|embed|logit|hybrid
+    std::string engram_bank, engram_inject, engram_adapter, engram_proof_ledger, engram_mode; // --engram-bank/--engram-inject/--engram-adapter/--engram-proof-ledger/--engram-mode
     float engram_embed_alpha = -1.0f, engram_logit_alpha = -1.0f;  // --engram-embed-alpha F --engram-logit-alpha F
     long long test_pin_limit_mib = 0;   // --test-pin-limit-mib N: test hook, a pinned request above N MiB fails (the fail-soft shrink of the RAM tier)
     int usage_swaps = 64;               // --usage-swaps N: swaps per round of the runtime expert usage tracking (0 = off)
@@ -187,6 +187,7 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--engram-bank") o.engram_bank = next();
         else if (a == "--engram-inject") o.engram_inject = next();
         else if (a == "--engram-adapter") o.engram_adapter = next();
+        else if (a == "--engram-proof-ledger") o.engram_proof_ledger = next();
         else if (a == "--engram-mode") o.engram_mode = next();
         else if (a == "--engram-embed-alpha") o.engram_embed_alpha = static_cast<float>(std::atof(next()));
         else if (a == "--engram-logit-alpha") o.engram_logit_alpha = static_cast<float>(std::atof(next()));
@@ -645,6 +646,7 @@ int main(int argc, char** argv) {
     eo.engram_bank = o.engram_bank;
     eo.engram_inject = o.engram_inject;
     eo.engram_adapter = o.engram_adapter;
+    eo.engram_proof_ledger = o.engram_proof_ledger;
     eo.engram_mode = o.engram_mode;
     eo.engram_embed_alpha = o.engram_embed_alpha;
     eo.engram_logit_alpha = o.engram_logit_alpha;

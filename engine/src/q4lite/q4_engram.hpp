@@ -39,6 +39,14 @@ public:
 
     bool load_inject(const std::string& path, std::string& err);
     bool load_inject2(const std::string& path, std::string& err);
+    // ORBXPROOF1 native proof-ledger gate for ORBXINJ2 banks. Verifies affine
+    // relation proof certificates over GF(2) (width*leaves <= 64 supported bits),
+    // rejects forged/conflicting/ambiguous proofs, and requires every ORBXINJ2 entry
+    // (scope, schema, raw key, provenance) to match a verified admitted fact.
+    bool load_proof_ledger(const std::string& path, std::string& err);
+    bool proof_ledger_loaded() const { return proof_ledger_loaded_; }
+    uint32_t proof_fact_count() const { return proof_fact_count_; }
+    uint32_t proof_admit_count() const { return proof_admit_count_; }
     // ORBXADP1: ordinary (key-independent) low-rank additive adapter control,
     // same site/rank/parameter budget as ORBXINJ2 but no key lookup.
     bool load_adapter(const std::string& path, std::string& err);
@@ -168,6 +176,18 @@ private:
     mutable uint64_t c_logit_rows_ = 0, c_logit_hits_ = 0, c_logit_misses_ = 0, c_logit_modified_ = 0;
     mutable uint64_t c_logit_token_oob_ = 0;
     mutable uint64_t inj2_hits_ = 0, inj2_misses_ = 0, inj2_active_ = 0;
+    // ORBXPROOF1 verified admission records
+    struct ProofAdmit {
+        uint64_t scope = 0;
+        uint64_t provenance = 0;
+        uint32_t schema = 0;
+        uint32_t key_len = 0;
+        uint32_t tokens[8] = {};
+    };
+    bool proof_ledger_loaded_ = false;
+    uint64_t proof_scope_ = 0;
+    uint32_t proof_fact_count_ = 0, proof_admit_count_ = 0;
+    std::vector<ProofAdmit> proof_admits_;
     // ORBXADP1 ordinary adapter control
     bool adapter_loaded_ = false;
     uint32_t adp_rank_ = 0, adp_dim_ = 0, adp_site_layer_ = 0, adp_dtype_ = 0;

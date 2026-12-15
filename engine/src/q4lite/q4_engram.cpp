@@ -269,6 +269,196 @@ bool EngramExtension::load_inject2(const std::string& path, std::string& err) {
     return true;
 }
 
+bool EngramExtension::load_proof_ledger(const std::string& path, std::string& err) {
+    proof_ledger_loaded_ = false; proof_admits_.clear(); proof_fact_count_ = proof_admit_count_ = 0;
+    auto fail = [&](const std::string& msg) { err = "engram proof-ledger: " + msg + " in " + path; return false; };
+    if (!inject2_loaded_) return fail("requires a loaded ORBXINJ2 bank");
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return fail("cannot open");
+    if (std::fseek(f, 0, SEEK_END) != 0) { std::fclose(f); return fail("seek failed"); }
+    const long sz = std::ftell(f);
+    if (sz < 56 || sz > (512L << 20)) { std::fclose(f); return fail("bad file size"); }
+    if (std::fseek(f, 0, SEEK_SET) != 0) { std::fclose(f); return fail("seek failed"); }
+    std::vector<uint8_t> buf(static_cast<size_t>(sz));
+    if (std::fread(buf.data(), 1, buf.size(), f) != buf.size()) { std::fclose(f); return fail("short read"); }
+    std::fclose(f);
+    if (std::memcmp(buf.data(), "ORBXPROF", 8) != 0) return fail("bad magic");
+    const uint8_t* p = buf.data() + 8;
+    const uint8_t* end = buf.data() + buf.size();
+    auto rd32 = [&](uint32_t& v) -> bool {
+        if (end - p < 4) return false;
+        std::memcpy(&v, p, 4); p += 4; return true;
+    };
+    auto rd64 = [&](uint64_t& v) -> bool {
+        if (end - p < 8) return false;
+        std::memcpy(&v, p, 8); p += 8; return true;
+    };
+    uint32_t version = 0, header_bytes = 0, width = 0, n_leaves = 0, n_relations = 0, n_facts = 0, res0 = 0, res1 = 0;
+    uint64_t scope = 0, payload_hash = 0;
+    if (!rd32(version) || !rd32(header_bytes) || !rd32(width) || !rd32(n_leaves) || !rd32(n_relations) ||
+        !rd32(n_facts) || !rd32(res0) || !rd32(res1) || !rd64(scope) || !rd64(payload_hash)) return fail("truncated header");
+    if (version != 1 || header_bytes != 56 || res0 != 0 || res1 != 0) return fail("bad version/header/reserved");
+    if (width < 1 || width > 64) return fail("width out of range");
+    if (n_leaves < 1 || n_leaves > 4096 || static_cast<uint64_t>(width) * n_leaves > 64)
+        return fail("unsupported leaf layout (need width*leaves <= 64)");
+    if (n_relations < 1 || n_relations > 4096) return fail("n_relations out of range");
+    if (n_facts < 1 || n_facts > 65536) return fail("n_facts out of range");
+    uint64_t fnv = 14695981039346656037ull;
+    for (const uint8_t* q = p; q < end; ++q) { fnv ^= *q; fnv *= 1099511628211ull; }
+    if (fnv != payload_hash) return fail("payload hash mismatch");
+    const uint64_t wmask = (width == 64) ? ~0ull : ((1ull << width) - 1ull);
+    std::vector<uint64_t> leaf_known(n_leaves), leaf_val(n_leaves);
+    for (uint32_t i = 0; i < n_leaves; ++i) {
+        if (!rd64(leaf_known[i]) || !rd64(leaf_val[i])) return fail("truncated leaves");
+        if ((leaf_known[i] & ~wmask) || (leaf_val[i] & ~wmask) || (leaf_val[i] & ~leaf_known[i]))
+            return fail("invalid leaf known mask/value");
+    }
+    struct Node { uint32_t kind, a, b; uint64_t imm; };
+    struct Relation { std::vector<Node> nodes; };
+    std::vector<Relation> rels(n_relations);
+    for (uint32_t r = 0; r < n_relations; ++r) {
+        uint32_t nn = 0;
+        if (!rd32(nn) || nn < 1 || nn > 1024) return fail("bad relation node count");
+        rels[r].nodes.resize(nn);
+        for (uint32_t j = 0; j < nn; ++j) {
+            Node nd{};
+            if (!rd32(nd.kind) || !rd32(nd.a) || !rd32(nd.b) || !rd64(nd.imm)) return fail("truncated node");
+            if (nd.kind != 0 && nd.kind != 1 && nd.kind != 4 && nd.kind != 5 && nd.kind != 6 && nd.kind != 7) {
+                if (nd.kind != 2 && nd.kind != 3) return fail("unsupported relation node kind");
+            }
+            if (nd.kind == 2 || nd.kind == 4 || nd.kind == 5 || nd.kind == 6 || nd.kind == 7) {
+                if (nd.a >= j) return fail("node child out of order");
+            } else if (nd.kind == 3) {
+                if (nd.a >= j || nd.b >= j) return fail("xor child out of order");
+            } else if (nd.kind == 0) {
+                if (nd.a > n_leaves) return fail("input slot out of range");
+            } else if (nd.kind == 1) {
+                if (nd.imm > wmask) return fail("literal out of width");
+            }
+            if ((nd.kind == 4 && nd.imm > wmask) || ((nd.kind == 5 || nd.kind == 6 || nd.kind == 7) && (nd.imm >= width)))
+                return fail("operator constant out of range");
+            rels[r].nodes[j] = nd;
+        }
+    }
+    struct Row { uint64_t mask; uint8_t c; };
+    using Rows = std::vector<Row>;
+    auto eval_rel = [&](uint32_t rid, const Rows& prev, bool has_prev, Rows& out, std::string& why) -> bool {
+        const auto& nodes = rels[rid].nodes;
+        std::vector<Rows> vals(nodes.size());
+        for (size_t j = 0; j < nodes.size(); ++j) {
+            const Node& nd = nodes[j];
+            Rows cur(width);
+            if (nd.kind == 0) {
+                const uint32_t slot = nd.a;
+                if (slot == 0) {
+                    if (!has_prev) { why = "prev used before first relation"; return false; }
+                    cur = prev;
+                } else {
+                    const uint32_t base = (slot - 1) * width;
+                    for (uint32_t b = 0; b < width; ++b) cur[b] = Row{1ull << (base + b), 0};
+                }
+            } else if (nd.kind == 1) {
+                for (uint32_t b = 0; b < width; ++b) cur[b] = Row{0, static_cast<uint8_t>((nd.imm >> b) & 1u)};
+            } else if (nd.kind == 2) {
+                for (uint32_t b = 0; b < width; ++b) cur[b] = Row{vals[nd.a][b].mask, static_cast<uint8_t>(vals[nd.a][b].c ^ 1u)};
+            } else if (nd.kind == 3) {
+                for (uint32_t b = 0; b < width; ++b) {
+                    const Row& x = vals[nd.a][b]; const Row& y = vals[nd.b][b];
+                    cur[b] = Row{x.mask ^ y.mask, static_cast<uint8_t>(x.c ^ y.c)};
+                }
+            } else if (nd.kind == 4) {
+                for (uint32_t b = 0; b < width; ++b) {
+                    const bool keep = ((nd.imm >> b) & 1u) != 0;
+                    cur[b] = keep ? vals[nd.a][b] : Row{0, 0};
+                }
+            } else if (nd.kind == 5) {  // shl
+                const uint32_t k = static_cast<uint32_t>(nd.imm);
+                for (uint32_t b = 0; b < width; ++b) cur[b] = (b >= k) ? vals[nd.a][b - k] : Row{0, 0};
+            } else if (nd.kind == 6) {  // shr
+                const uint32_t k = static_cast<uint32_t>(nd.imm);
+                for (uint32_t b = 0; b < width; ++b) cur[b] = (b + k < width) ? vals[nd.a][b + k] : Row{0, 0};
+            } else if (nd.kind == 7) {  // rot left
+                const uint32_t k = static_cast<uint32_t>(nd.imm);
+                for (uint32_t b = 0; b < width; ++b) cur[b] = vals[nd.a][(b + width - k) % width];
+            } else { why = "bad node"; return false; }
+            vals[j] = std::move(cur);
+        }
+        out = std::move(vals.back());
+        return true;
+    };
+    uint64_t allowed_mask = 0, packed_vals = 0;
+    for (uint32_t i = 0; i < n_leaves; ++i) {
+        allowed_mask |= leaf_known[i] << (i * width);
+        packed_vals |= leaf_val[i] << (i * width);
+    }
+    auto parity64 = [](uint64_t x) { x ^= x >> 32; x ^= x >> 16; x ^= x >> 8; x ^= x >> 4; x ^= x >> 2; x ^= x >> 1; return static_cast<uint32_t>(x & 1u); };
+    std::vector<ProofAdmit> admits;
+    for (uint32_t fi = 0; fi < n_facts; ++fi) {
+        uint32_t n_paths = 0, schema = 0, query_index = 0, key_len = 0, resf = 0;
+        uint64_t provenance = 0, claim_mask = 0, claim_value = 0;
+        uint32_t toks[8] = {};
+        if (!rd32(n_paths) || !rd64(provenance) || !rd32(schema) || !rd32(query_index) || !rd32(key_len) || !rd32(resf))
+            return fail("truncated fact");
+        for (int k = 0; k < 8; ++k) if (!rd32(toks[k])) return fail("truncated fact key");
+        if (!rd64(claim_mask) || !rd64(claim_value)) return fail("truncated fact proof");
+        if (resf != 0 || key_len < 1 || key_len > 8 || provenance == 0) return fail("invalid fact header");
+        for (int k = static_cast<int>(key_len); k < 8; ++k) if (toks[k] != 0) return fail("non-zero padding token");
+        if (n_paths < 1 || n_paths > 64) return fail("bad path count");
+        uint64_t rec_mask = 0, rec_value = 0;
+        for (uint32_t pi = 0; pi < n_paths; ++pi) {
+            uint32_t nr = 0;
+            if (!rd32(nr) || nr < 1 || nr > n_relations) return fail("bad path relation count");
+            Rows prev; bool has_prev = false;
+            for (uint32_t rj = 0; rj < nr; ++rj) {
+                uint32_t rid = 0;
+                if (!rd32(rid) || rid >= n_relations) return fail("path relation id out of range");
+                Rows cur; std::string why;
+                if (!eval_rel(rid, prev, has_prev, cur, why)) return fail("relation eval failed: " + why);
+                prev = std::move(cur); has_prev = true;
+            }
+            uint64_t pm = 0, pv = 0;
+            for (uint32_t b = 0; b < width; ++b) {
+                const Row& row = prev[b];
+                if ((row.mask & ~allowed_mask) != 0) continue;  // depends on unknown leaf bit -> unproven
+                pm |= 1ull << b;
+                uint32_t bit = (row.c & 1u) ^ parity64(row.mask & packed_vals);
+                if (bit) pv |= 1ull << b;
+            }
+            const uint64_t overlap = rec_mask & pm;
+            if (((rec_value ^ pv) & overlap) != 0) return fail("conflicting proof paths (ambiguous)");
+            rec_mask |= pm; rec_value = (rec_value & ~pm) | pv;
+        }
+        if (claim_mask > wmask || claim_value > wmask || (claim_value & ~claim_mask) != 0) return fail("claimed proof out of range");
+        if (rec_mask != claim_mask || rec_value != claim_value) return fail("proof mask/value mismatch");
+        ProofAdmit ad; ad.scope = scope; ad.provenance = provenance; ad.schema = schema; ad.key_len = key_len;
+        for (uint32_t k = 0; k < key_len; ++k) ad.tokens[k] = toks[k];
+        for (const auto& old : admits) {
+            if (old.scope == ad.scope && old.schema == ad.schema && old.provenance == ad.provenance &&
+                old.key_len == ad.key_len && std::memcmp(old.tokens, ad.tokens, ad.key_len * 4) == 0)
+                return fail("duplicate admission key");
+        }
+        admits.push_back(ad);
+    }
+    if (p != end) return fail("trailing bytes after facts");
+    // gate: every ORBXINJ2 entry must match a verified admitted fact on scope/schema/raw key/provenance
+    for (const auto& e : inj2_entries_) {
+        bool found = false;
+        for (const auto& ad : admits) {
+            if (ad.scope == e.scope && ad.schema == e.schema && ad.key_len == inj2_key_len_ &&
+                ad.provenance == e.provenance && std::memcmp(ad.tokens, e.tokens, inj2_key_len_ * 4) == 0) {
+                found = true; break;
+            }
+        }
+        if (!found) return fail("bank entry (scope/schema/raw key/provenance) is not admitted by ledger");
+    }
+    if (scope != inj2_scope_) return fail("ledger scope does not match bank scope");
+    proof_scope_ = scope; proof_fact_count_ = n_facts;
+    proof_admit_count_ = static_cast<uint32_t>(admits.size());
+    proof_admits_ = std::move(admits);
+    proof_ledger_loaded_ = true;
+    return true;
+}
+
 bool EngramExtension::compute_hidden_inject2(const int32_t hist8[8], const int32_t* ids, int N, int HD,
                                              std::vector<float>& deltas, std::vector<uint8_t>& active) const {
     if (!inject2_loaded_ || static_cast<uint32_t>(HD) != inj2_dim_ || N <= 0 || !ids) return false;

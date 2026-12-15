@@ -622,7 +622,7 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
         I.pre_rows.resize(I.ple_rows.size());
         I.hash.init(c.ngram, c.ngram_heads, c.ngram_vocab_base, c.V, c.ngram_seed, 0, c.eos_id);
     }
-    if (!opt.engram_bank.empty() || !opt.engram_inject.empty() || !opt.engram_adapter.empty()) {
+    if (!opt.engram_bank.empty() || !opt.engram_inject.empty() || !opt.engram_adapter.empty() || !opt.engram_proof_ledger.empty()) {
         I.engram.reset(new EngramExtension);
         if (!opt.engram_bank.empty()) {
             if (!I.engram->load(opt.engram_bank, opt.engram_mode, opt.engram_embed_alpha, opt.engram_logit_alpha, err)) return false;
@@ -641,6 +641,12 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
                     err = "engram inject2: site_layer has no PLE block"; return false;
                 }
             }
+        }
+        if (!opt.engram_proof_ledger.empty()) {
+            if (!I.engram->inject2_loaded()) {
+                err = "engram proof-ledger requires --engram-inject with an ORBXINJ2 bank"; return false;
+            }
+            if (!I.engram->load_proof_ledger(opt.engram_proof_ledger, err)) return false;
         }
         if (!opt.engram_adapter.empty()) {
             if (!opt.engram_inject.empty()) { err = "engram adapter: cannot combine --engram-adapter with --engram-inject"; return false; }
@@ -667,12 +673,13 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
                 if (!dalloc(&I.d_inj_active, M, "engram inject active mask", err)) return false;
                 I.inj_active_host.resize(M);
             }
-            std::fprintf(stderr, "q4lite engram: bank loaded: %s entries=%u cap=%u mode=%d embed_alpha=%g logit_alpha=%g inject=%s buckets=%d gate=%g inj2=%d rank=%u key_len=%u adapter=%d arank=%u%s\n",
+            std::fprintf(stderr, "q4lite engram: bank loaded: %s entries=%u cap=%u mode=%d embed_alpha=%g logit_alpha=%g inject=%s buckets=%d gate=%g inj2=%d rank=%u key_len=%u adapter=%d arank=%u proof_ledger=%d proof_facts=%u proof_admits=%u%s\n",
                          opt.engram_bank.c_str(), I.engram->entries(), I.engram->table_cap(), I.engram->mode_mask(),
                          static_cast<double>(I.engram->embed_alpha()), static_cast<double>(I.engram->logit_alpha()),
                          opt.engram_inject.c_str(), I.engram->inject_buckets(), static_cast<double>(I.engram->inject_gate()),
                          I.engram->inject2_loaded() ? 1 : 0, I.engram->inject2_rank(), I.engram->inject2_key_len(),
                          I.engram->adapter_loaded() ? 1 : 0, I.engram->adapter_rank(),
+                         I.engram->proof_ledger_loaded() ? 1 : 0, I.engram->proof_fact_count(), I.engram->proof_admit_count(),
                          I.graphs ? "" : " (graphs off)");
         }
     }
