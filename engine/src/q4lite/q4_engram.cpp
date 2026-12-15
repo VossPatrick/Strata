@@ -323,13 +323,13 @@ bool EngramExtension::load_proof_ledger(const std::string& path, std::string& er
         for (uint32_t j = 0; j < nn; ++j) {
             Node nd{};
             if (!rd32(nd.kind) || !rd32(nd.a) || !rd32(nd.b) || !rd64(nd.imm)) return fail("truncated node");
-            if (nd.kind != 0 && nd.kind != 1 && nd.kind != 4 && nd.kind != 5 && nd.kind != 6 && nd.kind != 7) {
+            if (nd.kind != 0 && nd.kind != 1 && nd.kind != 4 && nd.kind != 5 && nd.kind != 6 && nd.kind != 7 && nd.kind != 8 && nd.kind != 9) {
                 if (nd.kind != 2 && nd.kind != 3) return fail("unsupported relation node kind");
             }
             if (nd.kind == 2 || nd.kind == 4 || nd.kind == 5 || nd.kind == 6 || nd.kind == 7) {
                 if (nd.a >= j) return fail("node child out of order");
-            } else if (nd.kind == 3) {
-                if (nd.a >= j || nd.b >= j) return fail("xor child out of order");
+            } else if (nd.kind == 3 || nd.kind == 8 || nd.kind == 9) {
+                if (nd.a >= j || nd.b >= j) return fail("binary child out of order");
             } else if (nd.kind == 0) {
                 if (nd.a > n_leaves) return fail("input slot out of range");
             } else if (nd.kind == 1) {
@@ -340,8 +340,14 @@ bool EngramExtension::load_proof_ledger(const std::string& path, std::string& er
             rels[r].nodes[j] = nd;
         }
     }
-    struct Row { uint64_t mask; uint8_t c; };
+    struct Row { uint64_t mask; uint8_t c; bool unk = false; };
     using Rows = std::vector<Row>;
+    uint64_t allowed_mask = 0, packed_vals = 0;
+    for (uint32_t i = 0; i < n_leaves; ++i) {
+        allowed_mask |= leaf_known[i] << (i * width);
+        packed_vals |= leaf_val[i] << (i * width);
+    }
+    auto parity64 = [](uint64_t x) { x ^= x >> 32; x ^= x >> 16; x ^= x >> 8; x ^= x >> 4; x ^= x >> 2; x ^= x >> 1; return static_cast<uint32_t>(x & 1u); };
     auto eval_rel = [&](uint32_t rid, const Rows& prev, bool has_prev, Rows& out, std::string& why) -> bool {
         const auto& nodes = rels[rid].nodes;
         std::vector<Rows> vals(nodes.size());
@@ -360,16 +366,19 @@ bool EngramExtension::load_proof_ledger(const std::string& path, std::string& er
             } else if (nd.kind == 1) {
                 for (uint32_t b = 0; b < width; ++b) cur[b] = Row{0, static_cast<uint8_t>((nd.imm >> b) & 1u)};
             } else if (nd.kind == 2) {
-                for (uint32_t b = 0; b < width; ++b) cur[b] = Row{vals[nd.a][b].mask, static_cast<uint8_t>(vals[nd.a][b].c ^ 1u)};
+                for (uint32_t b = 0; b < width; ++b) {
+                    const Row& x = vals[nd.a][b];
+                    cur[b] = Row{x.mask, static_cast<uint8_t>(x.c ^ 1u), x.unk};
+                }
             } else if (nd.kind == 3) {
                 for (uint32_t b = 0; b < width; ++b) {
                     const Row& x = vals[nd.a][b]; const Row& y = vals[nd.b][b];
-                    cur[b] = Row{x.mask ^ y.mask, static_cast<uint8_t>(x.c ^ y.c)};
+                    cur[b] = Row{x.mask ^ y.mask, static_cast<uint8_t>(x.c ^ y.c), x.unk || y.unk};
                 }
             } else if (nd.kind == 4) {
                 for (uint32_t b = 0; b < width; ++b) {
                     const bool keep = ((nd.imm >> b) & 1u) != 0;
-                    cur[b] = keep ? vals[nd.a][b] : Row{0, 0};
+                    cur[b] = keep ? vals[nd.a][b] : Row{0, 0, false};
                 }
             } else if (nd.kind == 5) {  // shl
                 const uint32_t k = static_cast<uint32_t>(nd.imm);
@@ -380,18 +389,53 @@ bool EngramExtension::load_proof_ledger(const std::string& path, std::string& er
             } else if (nd.kind == 7) {  // rot left
                 const uint32_t k = static_cast<uint32_t>(nd.imm);
                 for (uint32_t b = 0; b < width; ++b) cur[b] = vals[nd.a][(b + width - k) % width];
+            } else if (nd.kind == 8 || nd.kind == 9) {  // carry-DP add (8) / sub (9)
+                // Extract known/value bits of both operands from their affine rows (conservative:
+                // bits depending on unknown leaf bits are treated as unknown with both 0/1 possible).
+                std::vector<int> abits(width, -1), bbits(width, -1);
+                for (uint32_t b = 0; b < width; ++b) {
+                    const Row& ra = vals[nd.a][b];
+                    if (!ra.unk && (ra.mask & ~allowed_mask) == 0) abits[b] = static_cast<int>((ra.c & 1u) ^ parity64(ra.mask & packed_vals));
+                    const Row& rb = vals[nd.b][b];
+                    if (!rb.unk && (rb.mask & ~allowed_mask) == 0) bbits[b] = static_cast<int>((rb.c & 1u) ^ parity64(rb.mask & packed_vals));
+                }
+                bool state_possible[2] = {true, false};
+                for (uint32_t b = 0; b < width; ++b) {
+                    bool out_possible[2] = {false, false};
+                    bool next_state[2] = {false, false};
+                    for (int st = 0; st < 2; ++st) {
+                        if (!state_possible[st]) continue;
+                        const int alo = (abits[b] < 0) ? 0 : abits[b], ahi = (abits[b] < 0) ? 1 : abits[b];
+                        const int blo = (bbits[b] < 0) ? 0 : bbits[b], bhi = (bbits[b] < 0) ? 1 : bbits[b];
+                        for (int av = alo; av <= ahi; ++av) {
+                            for (int bv = blo; bv <= bhi; ++bv) {
+                                if (nd.kind == 8) {
+                                    const int s = av + bv + st;
+                                    out_possible[s & 1] = true;
+                                    next_state[(s >> 1) & 1] = true;
+                                } else {
+                                    int d = av - bv - st;
+                                    int bo = 0;
+                                    if (d < 0) { d += 2; bo = 1; }
+                                    out_possible[d & 1] = true;
+                                    next_state[bo] = true;
+                                }
+                            }
+                        }
+                    }
+                    state_possible[0] = next_state[0]; state_possible[1] = next_state[1];
+                    if (out_possible[0] && out_possible[1]) {
+                        cur[b] = Row{0, 0, true};  // unknown bit: depends on unavailable/unknown information (non-affine)
+                    } else {
+                        cur[b] = Row{0, static_cast<uint8_t>(out_possible[1] ? 1u : 0u), false};
+                    }
+                }
             } else { why = "bad node"; return false; }
             vals[j] = std::move(cur);
         }
         out = std::move(vals.back());
         return true;
     };
-    uint64_t allowed_mask = 0, packed_vals = 0;
-    for (uint32_t i = 0; i < n_leaves; ++i) {
-        allowed_mask |= leaf_known[i] << (i * width);
-        packed_vals |= leaf_val[i] << (i * width);
-    }
-    auto parity64 = [](uint64_t x) { x ^= x >> 32; x ^= x >> 16; x ^= x >> 8; x ^= x >> 4; x ^= x >> 2; x ^= x >> 1; return static_cast<uint32_t>(x & 1u); };
     std::vector<ProofAdmit> admits;
     for (uint32_t fi = 0; fi < n_facts; ++fi) {
         uint32_t n_paths = 0, schema = 0, query_index = 0, key_len = 0, resf = 0;
@@ -419,7 +463,7 @@ bool EngramExtension::load_proof_ledger(const std::string& path, std::string& er
             uint64_t pm = 0, pv = 0;
             for (uint32_t b = 0; b < width; ++b) {
                 const Row& row = prev[b];
-                if ((row.mask & ~allowed_mask) != 0) continue;  // depends on unknown leaf bit -> unproven
+                if (row.unk || (row.mask & ~allowed_mask) != 0) continue;  // depends on unknown leaf bit -> unproven
                 pm |= 1ull << b;
                 uint32_t bit = (row.c & 1u) ^ parity64(row.mask & packed_vals);
                 if (bit) pv |= 1ull << b;

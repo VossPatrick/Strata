@@ -190,6 +190,19 @@ int main(int argc, char** argv) {
                   "proof gate: ring closure agreeing parallel paths accepted");
             check(ering.proof_ledger_loaded() && ering.proof_admit_count() == 2, "proof gate: ring counts");
         }
+        // native carry-DP certificates: add/sub with full carry/borrow and partial known mask
+        {
+            EngramExtension ecarry; std::string ecarry_err;
+            check(ecarry.load_inject((dir + "/valid.inj2").c_str(), ecarry_err), "proof gate: carry bank loads");
+            check(ecarry.load_proof_ledger((dir + "/carry.proof").c_str(), ecarry_err), "proof gate: carry-DP add/sub certificates accepted");
+            check(ecarry.proof_ledger_loaded() && ecarry.proof_fact_count() == 3 && ecarry.proof_admit_count() == 3, "proof gate: carry counts");
+        }
+        for (const char* cname : {"carry_forged.proof", "carry_unknown_bit.proof"}) {
+            EngramExtension ec2; std::string ec2_err;
+            check(ec2.load_inject((dir + "/valid.inj2").c_str(), ec2_err), (std::string("proof gate: carry bad-case bank load ") + cname).c_str());
+            bool ok = ec2.load_proof_ledger((dir + "/" + cname).c_str(), ec2_err);
+            check(!ok && !ec2.proof_ledger_loaded() && !ec2_err.empty(), (std::string("proof gate: reject ") + cname).c_str());
+        }
         // valid ledger rejects a bank containing an unadmitted entry or wrong provenance/key
         for (const char* bank : {"valid_extra.inj2", "valid_wrongprov.inj2"}) {
             EngramExtension e3; std::string er3;
