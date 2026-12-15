@@ -15,7 +15,6 @@
 
 using u32 = uint32_t;
 using u64 = uint64_t;
-using u128 = unsigned __int128;
 
 // ---------------- BigNat: non-negative arbitrary precision, base 2^32 ----------------
 struct BigNat {
@@ -61,15 +60,17 @@ struct BigNat {
         for (size_t i = 0; i < a.d.size(); ++i) {
             u64 carry = 0;
             for (size_t j = 0; j < b.d.size(); ++j) {
-                u128 cur = (u128)a.d[i] * b.d[j] + r.d[i + j] + carry;
-                r.d[i + j] = (u32)(cur & 0xffffffffULL);
-                carry = (u64)(cur >> 32);
+                u64 prod = (u64)a.d[i] * (u64)b.d[j];
+                u64 plo = prod & 0xffffffffULL, phi = prod >> 32;
+                u64 sum = plo + (u64)r.d[i + j] + carry;
+                r.d[i + j] = (u32)(sum & 0xffffffffULL);
+                carry = phi + (sum >> 32);
             }
             size_t k = i + b.d.size();
             while (carry) {
-                u64 cur = (u64)r.d[k] + carry;
-                r.d[k] = (u32)(cur & 0xffffffffULL); carry = cur >> 32; ++k;
-                if (k >= r.d.size() && carry) r.d.push_back(0);
+                if (k >= r.d.size()) r.d.push_back(0);
+                u64 sum = (u64)r.d[k] + carry;
+                r.d[k] = (u32)(sum & 0xffffffffULL); carry = sum >> 32; ++k;
             }
         }
         r.norm(); return r;
