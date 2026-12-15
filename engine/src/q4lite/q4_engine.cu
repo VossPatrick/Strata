@@ -707,9 +707,9 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
             if (I.engram->adapter_site_layer() >= static_cast<uint32_t>(c.n_layers)) {
                 err = "engram adapter: site_layer out of model range"; return false;
             }
-            if (!m_->layers[I.engram->adapter_site_layer()].ple.present) {
-                err = "engram adapter: site_layer has no PLE block"; return false;
-            }
+            // R21: adapter site_layer may target ANY layer 0..n_layers-1. Layers with a
+            // PLE block keep the existing post-PLE hook inside f_ple; layers without PLE
+            // are injected after the layer's residual update (h_out) in run_layer below.
         }
         if (I.engram->enabled()) {
             if (opt.slots > 1) { err = "engram extension: --parallel > 1 is not supported by this build"; return false; }
@@ -2639,7 +2639,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     sec("embed");
     const bool loop_run = I.loop != nullptr && !I.loop_bypass;
     const bool use_hc_bf16 = (I.h_bf16 != nullptr && I.hc_rstd != nullptr) && N >= 64 && !opt.capture && !loop_run &&
-                             !I.win_mode && !I.batch && !I.seg && D == 2048 && c.hc == 4 && c.hc_rank == 256;
+                             !I.win_mode && !I.batch && !I.seg && D == 2048 && c.hc == 4 && c.hc_rank == 256 &&
+                             !(I.engram && I.engram->adapter_loaded());   // R21: keep f32 residual stream addressable for arbitrary-layer adapter injection
     auto f_hc_read_bf16 = [&](const HcWeights& hw, bool scatter_prev, bool want_xr, cudaStream_t st) {
         gpu::hc_scatter_norm_fwht_bf16(I.h_bf16, scatter_prev ? I.y : nullptr, scatter_prev ? I.raw : nullptr,
                                        hw.norm, c.hc, D, c.eps, N, I.hc_rstd, I.rot, st);
@@ -2726,6 +2727,13 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             bf16_pending_scatter = true;
         } else if (!fuse_pf_mi) {
             f_inject(s);
+        }
+        // R21: arbitrary-layer residual-stream injection for ORBXADP1 adapters on layers
+        // without a PLE block (PLE layers keep the original post-PLE hook inside f_ple).
+        if (I.engram && I.engram->adapter_loaded() &&
+            I.engram->adapter_site_layer() == static_cast<uint32_t>(il) && !Ly.ple.present) {
+            engram_hidden_inject(s, il);
+            if (!eng_inj_ok) return false;
         }
         capture(il, "h_out", I.h, HD);
         return true;
