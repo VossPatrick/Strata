@@ -406,6 +406,7 @@ struct Q4Engine::Impl {
     float* d_inj_basis = nullptr;
     float* d_inj_coeff = nullptr;
     int inj_gpu_rank = 0, inj_gpu_n_entries = 0;
+    std::map<int, cudaGraphExec_t> eng_inj_graphs;   // per-N captured graph for the GPU injection kernel
     std::vector<uint32_t> ple_rows;
     // the PLE rows of the NEXT prefill chunk, gathered on the host while the GPU runs this one (hint_next): valid for exactly these ids and this context
     std::vector<int32_t> hint, pre_ids;
@@ -667,6 +668,9 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
                 err = "engram proof-ledger requires --engram-inject with an ORBXINJ2 bank"; return false;
             }
             if (!I.engram->load_proof_ledger(opt.engram_proof_ledger, err)) return false;
+        }
+        if (opt.engram_inject_graph && !opt.engram_inject_gpu) {
+            err = "engram inject-graph requires --engram-inject-gpu"; return false;
         }
         if (opt.engram_inject_gpu) {
             if (!I.engram->inject2_loaded()) { err = "engram inject-gpu requires an ORBXINJ2 bank"; return false; }
@@ -985,6 +989,8 @@ void Q4Engine::destroy() {
     if (I.d_inj_ids) { cudaFree(I.d_inj_ids); I.d_inj_ids = nullptr; }
     if (I.d_inj_basis) { cudaFree(I.d_inj_basis); I.d_inj_basis = nullptr; }
     if (I.d_inj_coeff) { cudaFree(I.d_inj_coeff); I.d_inj_coeff = nullptr; }
+    for (auto& kv : I.eng_inj_graphs) if (kv.second) cudaGraphExecDestroy(kv.second);
+    I.eng_inj_graphs.clear();
     if (I.engram) { I.engram->report(); I.engram.reset(); }
     m_ = nullptr;
 }
@@ -1933,8 +1939,26 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 }
                 if (!cu_ok(cudaMemcpyAsync(I.d_inj_ids, I.inj_ids_host.data(), static_cast<size_t>(N) * sizeof(int32_t), cudaMemcpyHostToDevice, st), "engram inject-gpu ids H2D", err)) { eng_inj_ok = false; return; }
                 const dim3 grid(static_cast<unsigned>((static_cast<int>(HD) + threads - 1) / threads), static_cast<unsigned>(N));
-                k_engram_inject_lowrank<<<grid, static_cast<unsigned>(threads), 0, st>>>(I.h, I.d_inj_ids, I.d_inj_basis, I.d_inj_coeff, N, static_cast<int>(HD), I.inj_gpu_rank);
-                if (!cu_ok(cudaGetLastError(), "engram inject-gpu lowrank kernel", err)) { eng_inj_ok = false; return; }
+                if (opt.engram_inject_graph) {
+                    auto itg = I.eng_inj_graphs.find(N);
+                    if (itg == I.eng_inj_graphs.end()) {
+                        if (!cu_ok(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "engram inject-graph begin", err)) { eng_inj_ok = false; return; }
+                        k_engram_inject_lowrank<<<grid, static_cast<unsigned>(threads), 0, st>>>(I.h, I.d_inj_ids, I.d_inj_basis, I.d_inj_coeff, N, static_cast<int>(HD), I.inj_gpu_rank);
+                        cudaGraph_t gcap = nullptr;
+                        cudaError_t ce = cudaStreamEndCapture(st, &gcap);
+                        if (!cu_ok(ce, "engram inject-graph end", err)) { eng_inj_ok = false; return; }
+                        cudaGraphExec_t ge = nullptr;
+                        ce = cudaGraphInstantiate(&ge, gcap, 0);
+                        cudaGraphDestroy(gcap);
+                        if (!cu_ok(ce, "engram inject-graph instantiate", err)) { eng_inj_ok = false; return; }
+                        I.eng_inj_graphs[N] = ge;
+                        itg = I.eng_inj_graphs.find(N);
+                    }
+                    if (!cu_ok(cudaGraphLaunch(itg->second, st), "engram inject-graph launch", err)) { eng_inj_ok = false; return; }
+                } else {
+                    k_engram_inject_lowrank<<<grid, static_cast<unsigned>(threads), 0, st>>>(I.h, I.d_inj_ids, I.d_inj_basis, I.d_inj_coeff, N, static_cast<int>(HD), I.inj_gpu_rank);
+                    if (!cu_ok(cudaGetLastError(), "engram inject-gpu lowrank kernel", err)) { eng_inj_ok = false; return; }
+                }
                 return;
             }
             const bool okc = I.engram->adapter_loaded()
