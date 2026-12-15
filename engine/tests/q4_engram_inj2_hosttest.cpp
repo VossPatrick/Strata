@@ -143,6 +143,30 @@ int main(int argc, char** argv) {
         check(e.compute_hidden_inject(hist, ids, 1, 16, out) && out.size() == 16, "ORBXINJ1 compute");
     }
 
+    // 6. ORBXADP1 ordinary adapter control
+    {
+        EngramExtension e;
+        std::string er;
+        check(e.load_adapter((dir + "/valid.adp1").c_str(), er), "adapter valid load");
+        check(e.adapter_loaded() && e.adapter_rank() == 2, "adapter flags/rank");
+        std::vector<float> d; std::vector<uint8_t> a;
+        check(e.compute_adapter_delta(3, 16, d, a), "adapter compute");
+        bool active = a.size() == 3 && a[0] == 1 && a[1] == 1 && a[2] == 1;
+        FILE* f = std::fopen((dir + "/adapter_expected.f32").c_str(), "rb");
+        std::vector<float> exp(48);
+        const size_t n = f ? std::fread(exp.data(), 4, exp.size(), f) : 0;
+        if (f) std::fclose(f);
+        double maxerr = 0;
+        for (size_t i = 0; n == exp.size() && i < exp.size(); ++i) maxerr = std::max(maxerr, std::fabs(static_cast<double>(exp[i]) - static_cast<double>(d[i])));
+        check(active && n == exp.size() && maxerr < 1e-6, "adapter delta matches formula for all rows");
+        const char* bad[] = {"bad_adapter_version.adp1", "bad_adapter_hash.adp1", "truncated_adapter.adp1"};
+        for (const char* name : bad) {
+            EngramExtension e2; std::string er2;
+            check(!e2.load_adapter((dir + "/" + name).c_str(), er2) && !e2.adapter_loaded() && !er2.empty(),
+                  (std::string("reject ") + name).c_str());
+        }
+    }
+
     std::printf("SUMMARY failures=%d\n", g_fail);
     return g_fail == 0 ? 0 : 1;
 }
