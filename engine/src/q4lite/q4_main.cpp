@@ -53,6 +53,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <numeric>
 #include <sstream>
 #include <string>
@@ -1190,6 +1191,10 @@ int main(int argc, char** argv) {
             for (const auto& v : j.at("full_ids").a) ids.push_back(static_cast<int>(v.i()));
             const int co = static_cast<int>(j.at("cont_offset").i());
             const int rows = j.get("rows") ? static_cast<int>(j.at("rows").i()) : 160;
+            std::vector<int> job_targets;
+            if (const auto* tv = j.get("targets"); tv && tv->t == JVal::Arr) {
+                for (const auto& v : tv->a) job_targets.push_back(static_cast<int>(v.i()));
+            }
             const int P = static_cast<int>(ids.size());
             if (co + rows > P - 1 || rows > eo.max_tokens) { std::fprintf(stderr, "job %s: bad cont_offset / rows\n", id.c_str()); return 1; }
             const auto t0 = std::chrono::steady_clock::now();
@@ -1238,6 +1243,7 @@ int main(int argc, char** argv) {
             const int K = std::min(o.top, V);
             std::vector<int32_t> top_ids(static_cast<size_t>(rows) * K);
             std::vector<float> top_lg(static_cast<size_t>(rows) * K), lse(rows);
+            std::vector<float> target_lg(job_targets.empty() ? 0 : rows, std::numeric_limits<float>::quiet_NaN());
             std::vector<float> lg;
             bool nan = false;
             int a = 0;
@@ -1256,6 +1262,9 @@ int main(int argc, char** argv) {
                     const int row = lo_p - co + r;
                     const float* l = lg.data() + static_cast<size_t>(r) * V;
                     for (int i = 0; i < V && !nan; ++i) if (!std::isfinite(l[i])) nan = true;
+                    if (!job_targets.empty() && row < static_cast<int>(job_targets.size()) && job_targets[row] >= 0 && job_targets[row] < V) {
+                        target_lg[row] = l[job_targets[row]];
+                    }
                     topk_row(l, V, K, top_ids.data() + static_cast<size_t>(row) * K, top_lg.data() + static_cast<size_t>(row) * K, lse[row]);
                 }
                 a = b;
@@ -1274,6 +1283,10 @@ int main(int argc, char** argv) {
                 b.write(reinterpret_cast<const char*>(top_lg.data()), top_lg.size() * 4);
                 b.write(reinterpret_cast<const char*>(lse.data()), lse.size() * 4);
                 write_f32(base + ".R39.f32", r39);
+                if (!target_lg.empty()) {
+                    std::ofstream tb(base + ".tgt.f32", std::ios::binary);
+                    tb.write(reinterpret_cast<const char*>(target_lg.data()), static_cast<std::streamsize>(target_lg.size() * sizeof(float)));
+                }
                 std::ofstream g(base + ".gen.json");
                 g << "{\"nan\": " << (nan ? "true" : "false") << "}\n";
             }
