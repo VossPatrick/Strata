@@ -54,6 +54,7 @@ struct EngineOptions {
     std::string engram_inject;     // --engram-inject PATH (ORBXINJ1/2 native PLE residual injection)
     std::string engram_adapter;    // --engram-adapter PATH (ORBXADP1 ordinary low-rank adapter control)
     std::string engram_proof_ledger; // --engram-proof-ledger PATH (ORBXPROOF1 native admission gate for ORBXINJ2)
+    bool engram_inject_gpu = false;  // --engram-inject-gpu: device-resident basis/coeff low-rank kernel (ORBXINJ2)
     std::string engram_mode;       // --engram-mode off|embed|logit|hybrid (empty = header)
     float engram_embed_alpha = -1.0f;   // --engram-embed-alpha F (-1 = header)
     float engram_logit_alpha = -1.0f;   // --engram-logit-alpha F (-1 = header)

@@ -98,6 +98,7 @@ struct Opts {
     bool spec_host = false, spec_eager = false, info = false, version = false, capture = false, nan_check = true, profile = false, qsa_lsa = false;
     // --serve (q4_serve.hpp) and the flags of features that are not built yet (accepted, ignored, noted on stderr)
     bool serve = false;
+    bool engram_inject_gpu = false;     // --engram-inject-gpu: device-resident ORBXINJ2 low-rank kernel
     std::string eos_csv, bench_win;
     int reps = 20;
     std::vector<std::string> ignored;   // "--flag [value]" words that were accepted and ignored
@@ -188,6 +189,7 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--engram-inject") o.engram_inject = next();
         else if (a == "--engram-adapter") o.engram_adapter = next();
         else if (a == "--engram-proof-ledger") o.engram_proof_ledger = next();
+        else if (a == "--engram-inject-gpu") o.engram_inject_gpu = true;
         else if (a == "--engram-mode") o.engram_mode = next();
         else if (a == "--engram-embed-alpha") o.engram_embed_alpha = static_cast<float>(std::atof(next()));
         else if (a == "--engram-logit-alpha") o.engram_logit_alpha = static_cast<float>(std::atof(next()));
@@ -647,6 +649,7 @@ int main(int argc, char** argv) {
     eo.engram_inject = o.engram_inject;
     eo.engram_adapter = o.engram_adapter;
     eo.engram_proof_ledger = o.engram_proof_ledger;
+    eo.engram_inject_gpu = o.engram_inject_gpu;
     eo.engram_mode = o.engram_mode;
     eo.engram_embed_alpha = o.engram_embed_alpha;
     eo.engram_logit_alpha = o.engram_logit_alpha;

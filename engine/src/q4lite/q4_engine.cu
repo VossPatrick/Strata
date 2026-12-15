@@ -30,6 +30,21 @@ __global__ void k_engram_inject_hidden(float* h, const float* d_inj, int N, int 
     const size_t i = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) + static_cast<size_t>(threadIdx.x);
     if (i < total) h[i] += d_inj[i];
 }
+// Q10 GPU-resident factorized residual: basis [rank*HD] and scaled coefficients
+// [n_entries*rank] stay on the device; only int32 entry ids per row are transferred.
+__global__ void k_engram_inject_lowrank(float* h, const int32_t* entry_ids, const float* basis,
+                                        const float* scaled_coeff, int N, int HD, int rank) {
+    const int row = static_cast<int>(blockIdx.y);
+    if (row >= N) return;
+    const int32_t e = entry_ids[row];
+    if (e < 0) return;
+    const int d = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+    if (d >= HD) return;
+    const float* c = scaled_coeff + static_cast<size_t>(e) * static_cast<size_t>(rank);
+    float acc = 0.0f;
+    for (int r = 0; r < rank; ++r) acc += c[r] * basis[static_cast<size_t>(r) * static_cast<size_t>(HD) + static_cast<size_t>(d)];
+    h[static_cast<size_t>(row) * static_cast<size_t>(HD) + static_cast<size_t>(d)] += acc;
+}
 // ORBXINJ2: masked residual. Rows with active[row] == 0 are not touched at all
 // (byte-exact miss/zero/off parity, including IEEE signed zero).
 __global__ void k_engram_inject_hidden_masked(float* h, const float* d_inj, const uint8_t* active, int N, int HD) {
@@ -384,8 +399,13 @@ struct Q4Engine::Impl {
     std::vector<float> ple_host;
     std::vector<float> inj_host;
     std::vector<uint8_t> inj_active_host;
+    std::vector<int32_t> inj_ids_host;
     float* d_inj = nullptr;
     uint8_t* d_inj_active = nullptr;
+    int32_t* d_inj_ids = nullptr;
+    float* d_inj_basis = nullptr;
+    float* d_inj_coeff = nullptr;
+    int inj_gpu_rank = 0, inj_gpu_n_entries = 0;
     std::vector<uint32_t> ple_rows;
     // the PLE rows of the NEXT prefill chunk, gathered on the host while the GPU runs this one (hint_next): valid for exactly these ids and this context
     std::vector<int32_t> hint, pre_ids;
@@ -648,6 +668,25 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
             }
             if (!I.engram->load_proof_ledger(opt.engram_proof_ledger, err)) return false;
         }
+        if (opt.engram_inject_gpu) {
+            if (!I.engram->inject2_loaded()) { err = "engram inject-gpu requires an ORBXINJ2 bank"; return false; }
+            std::vector<float> basis, scaled; uint32_t rk = 0, dm = 0, ne = 0;
+            if (!I.engram->inject2_export_params(basis, scaled, rk, dm, ne) || rk == 0 || ne == 0 ||
+                dm != static_cast<uint32_t>(c.hcD()) || basis.size() != static_cast<size_t>(rk) * dm) {
+                err = "engram inject-gpu: parameter export failed"; return false;
+            }
+            I.inj_gpu_rank = static_cast<int>(rk); I.inj_gpu_n_entries = static_cast<int>(ne);
+            if (cudaMalloc(&I.d_inj_basis, basis.size() * sizeof(float)) != cudaSuccess ||
+                cudaMalloc(&I.d_inj_coeff, scaled.size() * sizeof(float)) != cudaSuccess ||
+                cudaMalloc(&I.d_inj_ids, static_cast<size_t>(M) * sizeof(int32_t)) != cudaSuccess) {
+                err = "engram inject-gpu: cudaMalloc failed"; return false;
+            }
+            if (cudaMemcpy(I.d_inj_basis, basis.data(), basis.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+                cudaMemcpy(I.d_inj_coeff, scaled.data(), scaled.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+                err = "engram inject-gpu: H2D parameter upload failed"; return false;
+            }
+            I.inj_ids_host.resize(static_cast<size_t>(M));
+        }
         if (!opt.engram_adapter.empty()) {
             if (!opt.engram_inject.empty()) { err = "engram adapter: cannot combine --engram-adapter with --engram-inject"; return false; }
             if (!I.engram->load_adapter(opt.engram_adapter, err)) return false;
@@ -673,13 +712,14 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
                 if (!dalloc(&I.d_inj_active, M, "engram inject active mask", err)) return false;
                 I.inj_active_host.resize(M);
             }
-            std::fprintf(stderr, "q4lite engram: bank loaded: %s entries=%u cap=%u mode=%d embed_alpha=%g logit_alpha=%g inject=%s buckets=%d gate=%g inj2=%d rank=%u key_len=%u adapter=%d arank=%u proof_ledger=%d proof_facts=%u proof_admits=%u%s\n",
+            std::fprintf(stderr, "q4lite engram: bank loaded: %s entries=%u cap=%u mode=%d embed_alpha=%g logit_alpha=%g inject=%s buckets=%d gate=%g inj2=%d rank=%u key_len=%u adapter=%d arank=%u proof_ledger=%d proof_facts=%u proof_admits=%u inject_gpu=%d%s\n",
                          opt.engram_bank.c_str(), I.engram->entries(), I.engram->table_cap(), I.engram->mode_mask(),
                          static_cast<double>(I.engram->embed_alpha()), static_cast<double>(I.engram->logit_alpha()),
                          opt.engram_inject.c_str(), I.engram->inject_buckets(), static_cast<double>(I.engram->inject_gate()),
                          I.engram->inject2_loaded() ? 1 : 0, I.engram->inject2_rank(), I.engram->inject2_key_len(),
                          I.engram->adapter_loaded() ? 1 : 0, I.engram->adapter_rank(),
                          I.engram->proof_ledger_loaded() ? 1 : 0, I.engram->proof_fact_count(), I.engram->proof_admit_count(),
+                         opt.engram_inject_gpu ? 1 : 0,
                          I.graphs ? "" : " (graphs off)");
         }
     }
@@ -942,6 +982,9 @@ void Q4Engine::destroy() {
     I.spec_verify = false;
     if (I.d_inj) { cudaFree(I.d_inj); I.d_inj = nullptr; }
     if (I.d_inj_active) { cudaFree(I.d_inj_active); I.d_inj_active = nullptr; }
+    if (I.d_inj_ids) { cudaFree(I.d_inj_ids); I.d_inj_ids = nullptr; }
+    if (I.d_inj_basis) { cudaFree(I.d_inj_basis); I.d_inj_basis = nullptr; }
+    if (I.d_inj_coeff) { cudaFree(I.d_inj_coeff); I.d_inj_coeff = nullptr; }
     if (I.engram) { I.engram->report(); I.engram.reset(); }
     m_ = nullptr;
 }
@@ -1881,6 +1924,19 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         const int threads = 256;
         const int blocks = static_cast<int>((total + threads - 1) / threads);
         if (I.engram->inject2_loaded() || I.engram->adapter_loaded()) {
+            if (opt.engram_inject_gpu && I.engram->inject2_loaded()) {
+                if (!I.d_inj_ids || !I.d_inj_basis || !I.d_inj_coeff || I.inj_gpu_rank <= 0) {
+                    err = "engram inject-gpu: device buffers missing"; eng_inj_ok = false; return;
+                }
+                if (!I.engram->compute_hidden_inject2_ids(I.engram_hist, ids, N, I.inj_ids_host)) {
+                    err = "engram inject-gpu: lookup failed"; eng_inj_ok = false; return;
+                }
+                if (!cu_ok(cudaMemcpyAsync(I.d_inj_ids, I.inj_ids_host.data(), static_cast<size_t>(N) * sizeof(int32_t), cudaMemcpyHostToDevice, st), "engram inject-gpu ids H2D", err)) { eng_inj_ok = false; return; }
+                const dim3 grid(static_cast<unsigned>((static_cast<int>(HD) + threads - 1) / threads), static_cast<unsigned>(N));
+                k_engram_inject_lowrank<<<grid, static_cast<unsigned>(threads), 0, st>>>(I.h, I.d_inj_ids, I.d_inj_basis, I.d_inj_coeff, N, static_cast<int>(HD), I.inj_gpu_rank);
+                if (!cu_ok(cudaGetLastError(), "engram inject-gpu lowrank kernel", err)) { eng_inj_ok = false; return; }
+                return;
+            }
             const bool okc = I.engram->adapter_loaded()
                                  ? I.engram->compute_adapter_delta(N, static_cast<int>(HD), I.inj_host, I.inj_active_host)
                                  : I.engram->compute_hidden_inject2(I.engram_hist, ids, N, static_cast<int>(HD), I.inj_host, I.inj_active_host);

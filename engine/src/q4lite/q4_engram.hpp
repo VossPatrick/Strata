@@ -67,6 +67,12 @@ public:
     // left untouched by the engine kernel (byte-exact miss/zero parity).
     bool compute_hidden_inject2(const int32_t hist8[8], const int32_t* ids, int N, int HD,
                                 std::vector<float>& deltas, std::vector<uint8_t>& active) const;
+    // Q10 GPU-resident low-rank path: exact lookup only returns entry ids per row (-1 = miss/inactive).
+    // basis [rank*dim] and scaled_coeff [n_entries*rank] (gate*coeff) are exported once for device upload.
+    bool compute_hidden_inject2_ids(const int32_t hist8[8], const int32_t* ids, int N,
+                                    std::vector<int32_t>& entry_ids) const;
+    bool inject2_export_params(std::vector<float>& basis, std::vector<float>& scaled_coeff,
+                               uint32_t& rank, uint32_t& dim, uint32_t& n_entries) const;
     bool inject2_any_active() const { return inject2_loaded_; }
     uint64_t inject2_hits() const { return inj2_hits_; }
     uint64_t inject2_misses() const { return inj2_misses_; }

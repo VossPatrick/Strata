@@ -215,6 +215,29 @@ int main(int argc, char** argv) {
         check(!e4.load_proof_ledger((dir + "/valid.proof").c_str(), er4) && !er4.empty(), "proof gate: rejects without ORBXINJ2 bank");
     }
 
+    // 8. Q10 GPU-resident path helpers: parameter export and exact lookup entry ids
+    {
+        EngramExtension e; std::string er;
+        check(e.load_inject((dir + "/valid.inj2").c_str(), er), "gpu path: valid bank loads");
+        std::vector<float> basis, scaled; uint32_t rk = 0, dm = 0, ne = 0;
+        check(e.inject2_export_params(basis, scaled, rk, dm, ne), "gpu path: export params ok");
+        check(rk == 4 && dm == 16 && ne == 2 && basis.size() == 64 && scaled.size() == 8, "gpu path: export shapes");
+        check(std::fabs(scaled[0] - 0.05f) < 1e-6f && std::fabs(scaled[4] + 0.15f) < 1e-6f, "gpu path: scaled coeff = gate*coeff");
+        const int32_t hist[8] = {0, 0, 0, 0, 0, 7, 8, 9};
+        const int32_t ids[6] = {10, 20, 30, 11, 21, 31};
+        std::vector<int32_t> eids;
+        check(e.compute_hidden_inject2_ids(hist, ids, 6, eids), "gpu path: entry id lookup ok");
+        check(eids.size() == 6 && eids[0] == -1 && eids[1] == -1 && eids[2] == 0 && eids[3] == -1 && eids[4] == -1 && eids[5] == 1,
+              "gpu path: entry ids match exact hits and misses");
+        check(e.inject2_hits() == 2 && e.inject2_misses() == 4 && e.inject2_active_rows() == 2, "gpu path: counters");
+        EngramExtension ez; std::string erz;
+        check(ez.load_inject((dir + "/zero.inj2").c_str(), erz), "gpu path: zero bank loads");
+        const int32_t zids[3] = {10, 20, 30};
+        std::vector<int32_t> ze;
+        check(ez.compute_hidden_inject2_ids(hist, zids, 3, ze) && ze[2] == -1, "gpu path: zero gate hit yields no active id");
+        check(ez.inject2_hits() == 1 && ez.inject2_misses() == 2 && ez.inject2_active_rows() == 0, "gpu path: zero gate counters");
+    }
+
     std::printf("SUMMARY failures=%d\n", g_fail);
     return g_fail == 0 ? 0 : 1;
 }

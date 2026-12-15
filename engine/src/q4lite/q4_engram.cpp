@@ -623,6 +623,53 @@ bool EngramExtension::compute_adapter_delta(int N, int HD, std::vector<float>& d
     return true;
 }
 
+bool EngramExtension::compute_hidden_inject2_ids(const int32_t hist8[8], const int32_t* ids, int N,
+                                                 std::vector<int32_t>& entry_ids) const {
+    if (!inject2_loaded_ || N <= 0 || !ids) return false;
+    entry_ids.assign(static_cast<size_t>(N), -1);
+    uint32_t ctx[8] = {};
+    for (uint32_t k = 0; k < inj2_key_len_; ++k) ctx[k] = static_cast<uint32_t>(hist8[8 - inj2_key_len_ + k]);
+    for (int i = 0; i < N; ++i) {
+        if (inj2_key_len_ > 1) std::memmove(ctx, ctx + 1, (inj2_key_len_ - 1) * sizeof(uint32_t));
+        if (ids[i] < 0) {
+            ctx[inj2_key_len_ - 1] = 0xffffffffu;
+            ++inj2_misses_;
+            continue;
+        }
+        ctx[inj2_key_len_ - 1] = static_cast<uint32_t>(ids[i]);
+        const uint64_t h = inj2_hash(inj2_scope_, static_cast<uint32_t>(inj2_schema_), inj2_key_len_, ctx);
+        int32_t found = -1; bool hit_any = false;
+        for (size_t idx : inj2_buckets_[h & inj2_bucket_mask_]) {
+            const Inj2Entry& e = inj2_entries_[idx];
+            if (e.hash == h && std::memcmp(e.tokens, ctx, inj2_key_len_ * sizeof(uint32_t)) == 0) {
+                hit_any = true;
+                for (uint32_t r = 0; r < inj2_rank_; ++r) if (e.gate * e.coeff[r] != 0.0f) found = static_cast<int32_t>(idx);
+                break;
+            }
+        }
+        if (!hit_any) { ++inj2_misses_; continue; }
+        ++inj2_hits_;
+        if (found < 0) continue;
+        entry_ids[static_cast<size_t>(i)] = found;
+        ++inj2_active_;
+    }
+    return true;
+}
+
+bool EngramExtension::inject2_export_params(std::vector<float>& basis, std::vector<float>& scaled_coeff,
+                                            uint32_t& rank, uint32_t& dim, uint32_t& n_entries) const {
+    if (!inject2_loaded_) return false;
+    rank = inj2_rank_; dim = inj2_dim_; n_entries = static_cast<uint32_t>(inj2_entries_.size());
+    basis = inj2_basis_;
+    scaled_coeff.resize(static_cast<size_t>(n_entries) * static_cast<size_t>(rank));
+    for (size_t e = 0; e < inj2_entries_.size(); ++e) {
+        for (uint32_t r = 0; r < rank; ++r) {
+            scaled_coeff[e * rank + r] = inj2_entries_[e].gate * inj2_entries_[e].coeff[r];
+        }
+    }
+    return true;
+}
+
 bool EngramExtension::load_inject(const std::string& path, std::string& err) {
     inject_loaded_ = false; inject2_loaded_ = false; inj_buckets_ = 0; inj_dim_ = 0; inj_gate_ = 0.0f; inj_vec_.clear();
     if (path.empty()) return true;
