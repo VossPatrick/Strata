@@ -37,9 +37,16 @@ public:
     bool load(const std::string& path, const std::string& mode_override,
               float embed_alpha_override, float logit_alpha_override, std::string& err);
 
-    bool enabled() const { return loaded_ && mode_mask_ != 0; }
-    bool embed_active() const { return enabled() && (mode_mask_ & 1u) != 0 && embed_alpha_ != 0.0f; }
-    bool logit_active() const { return enabled() && (mode_mask_ & 2u) != 0 && logit_alpha_ != 0.0f; }
+    bool load_inject(const std::string& path, std::string& err);
+    bool inject_loaded() const { return inject_loaded_; }
+    int inject_dim() const { return inj_dim_; }
+    int inject_buckets() const { return inj_buckets_; }
+    float inject_gate() const { return inj_gate_; }
+    bool compute_hidden_inject(const int32_t hist8[8], const int32_t* ids, int N, int HD,
+                               std::vector<float>& out) const;
+    bool enabled() const { return (loaded_ && mode_mask_ != 0) || inject_loaded_; }
+    bool embed_active() const { return loaded_ && enabled() && (mode_mask_ & 1u) != 0 && embed_alpha_ != 0.0f; }
+    bool logit_active() const { return loaded_ && enabled() && (mode_mask_ & 2u) != 0 && logit_alpha_ != 0.0f; }
     const std::string& path() const { return path_; }
     uint32_t entries() const { return n_entries_; }
     uint32_t table_cap() const { return table_cap_; }
@@ -96,6 +103,13 @@ private:
     // ORBXENG2: 11 top-1 schema banks + raw linear fusion coefficients
     int version_ = 1;
     bool key_v2_ = false;  // ORBXENG4 banks use the order-sensitive schema_key_v2
+    // ORBXENG4 hidden-state injection payload (separate ORBXINJ1 parameter file):
+    // per relation-bucket vector in R^HD times a scalar gate, added after the PLE block.
+    bool inject_loaded_ = false;
+    int inj_buckets_ = 0;
+    int inj_dim_ = 0;
+    float inj_gate_ = 0.0f;
+    std::vector<float> inj_vec_;
     int n_features_ = 0;
     int n_schemas_ = 0;
     std::vector<std::vector<Entry>> schemas_;

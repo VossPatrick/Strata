@@ -23,6 +23,13 @@
 #include "q4_moe_cpu_rdna23.hpp"
 #include "q4_specmoeoff.hpp"
 #include "q4_halo.hpp"
+
+// Phase-6 native hidden-state injection: residual added to the post-PLE hidden states.
+__global__ void k_engram_inject_hidden(float* h, const float* d_inj, int N, int HD) {
+    const size_t total = static_cast<size_t>(N) * static_cast<size_t>(HD);
+    const size_t i = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) + static_cast<size_t>(threadIdx.x);
+    if (i < total) h[i] += d_inj[i];
+}
 #include "q4_sublayer_mega.cuh"
 #include "ling32_kernels.hpp"
 #include "strata/core/q4_arch_switch.hpp"
@@ -365,6 +372,8 @@ struct Q4Engine::Impl {
     bool seg = false;
     std::vector<int> sg_slot, sg_row0, sg_n, sg_pos, sg_lrow;
     std::vector<float> ple_host;
+    std::vector<float> inj_host;
+    float* d_inj = nullptr;
     std::vector<uint32_t> ple_rows;
     // the PLE rows of the NEXT prefill chunk, gathered on the host while the GPU runs this one (hint_next): valid for exactly these ids and this context
     std::vector<int32_t> hint, pre_ids;
@@ -601,16 +610,31 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
         I.pre_rows.resize(I.ple_rows.size());
         I.hash.init(c.ngram, c.ngram_heads, c.ngram_vocab_base, c.V, c.ngram_seed, 0, c.eos_id);
     }
-    if (!opt.engram_bank.empty()) {
+    if (!opt.engram_bank.empty() || !opt.engram_inject.empty()) {
         I.engram.reset(new EngramExtension);
-        if (!I.engram->load(opt.engram_bank, opt.engram_mode, opt.engram_embed_alpha, opt.engram_logit_alpha, err)) return false;
+        if (!opt.engram_bank.empty()) {
+            if (!I.engram->load(opt.engram_bank, opt.engram_mode, opt.engram_embed_alpha, opt.engram_logit_alpha, err)) return false;
+        }
+        if (!opt.engram_inject.empty()) {
+            if (!I.engram->load_inject(opt.engram_inject, err)) return false;
+            if (I.engram->inject_dim() != static_cast<int>(c.hcD())) {
+                err = "engram inject: dim " + std::to_string(I.engram->inject_dim()) + " != hidden hcD " + std::to_string(c.hcD());
+                return false;
+            }
+        }
         if (I.engram->enabled()) {
             if (opt.slots > 1) { err = "engram extension: --parallel > 1 is not supported by this build"; return false; }
             if (I.engram->embed_active() && (!I.ple || !has_ple)) { err = "engram embed mode requires --ple-gguf and a model with PLE layers"; return false; }
+            if (I.engram->inject_loaded() && (!I.ple || !has_ple)) { err = "engram inject requires --ple-gguf and a model with PLE layers"; return false; }
             I.graphs = false;   // single generic forward path: the host engram hooks run exactly once per token
-            std::fprintf(stderr, "q4lite engram: bank loaded: %s entries=%u cap=%u mode=%d embed_alpha=%g logit_alpha=%g%s\n",
+            if (I.engram->inject_loaded()) {
+                if (!dalloc(&I.d_inj, M * HD, "engram inject", err)) return false;
+                I.inj_host.resize(M * HD);
+            }
+            std::fprintf(stderr, "q4lite engram: bank loaded: %s entries=%u cap=%u mode=%d embed_alpha=%g logit_alpha=%g inject=%s buckets=%d gate=%g%s\n",
                          opt.engram_bank.c_str(), I.engram->entries(), I.engram->table_cap(), I.engram->mode_mask(),
                          static_cast<double>(I.engram->embed_alpha()), static_cast<double>(I.engram->logit_alpha()),
+                         opt.engram_inject.c_str(), I.engram->inject_buckets(), static_cast<double>(I.engram->inject_gate()),
                          I.graphs ? "" : " (graphs off)");
         }
     }
@@ -1794,6 +1818,18 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         I.pre_valid = false;
         if (!cu_ok(cudaMemcpyAsync(I.ple_emb, I.ple_host.data(), static_cast<size_t>(N) * c.ple_dim * sizeof(float), cudaMemcpyHostToDevice, s), "ple H2D", err)) { ok = false; return; }
     };
+    auto engram_hidden_inject = [&](cudaStream_t st) {
+        if (!I.engram || !I.engram->inject_loaded() || !I.d_inj || !ids || N <= 0) return;
+        if (N > static_cast<int>(opt.max_tokens)) return;
+        if (I.batch || I.seg || I.tree_req || I.win_req) return;
+        if (!I.engram->compute_hidden_inject(I.engram_hist, ids, N, static_cast<int>(HD), I.inj_host)) return;
+        if (!cu_ok(cudaMemcpyAsync(I.d_inj, I.inj_host.data(), static_cast<size_t>(N) * HD * sizeof(float), cudaMemcpyHostToDevice, st), "engram inject H2D", err)) return;
+        const size_t total = static_cast<size_t>(N) * static_cast<size_t>(HD);
+        const int threads = 256;
+        const int blocks = static_cast<int>((total + threads - 1) / threads);
+        k_engram_inject_hidden<<<static_cast<unsigned>(blocks), static_cast<unsigned>(threads), 0, st>>>(I.h, I.d_inj, N, static_cast<int>(HD));
+        (void)cu_ok(cudaGetLastError(), "engram inject kernel", err);
+    };
     auto f_ple = [&](int il, cudaStream_t st) {
         const Layer& Ly = m_->layers[il];
         L::fwht128(I.ple_emb, I.ple_embr, N, c.ple_dim, st);
@@ -1819,6 +1855,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             gpu::ple_conv_only_tree(I.h, I.ple_gv, I.ple_gvn, Ly.ple.conv, I.ple_hist, I.active_tree_parent, N, HD, c.ple_conv_k, c.ngram, st);
         } else if (I.win_mode) gpu::ple_conv_only(I.h, I.ple_gv, I.ple_gvn, Ly.ple.conv, I.ple_hist, N, HD, c.ple_conv_k, c.ngram, st);   // a verify window leaves the history to ple_hist_commit
         else gpu::ple_conv_add(I.h, I.ple_gv, I.ple_gvn, Ly.ple.conv, I.ple_hist, I.ple_tmp, N, HD, c.ple_conv_k, c.ngram, st);
+        engram_hidden_inject(st);   // Phase-6 residual memory injection immediately after the original PLE block
     };
 
     // STRATA_Q4_D_PLE (default on, =0 off) (decode graph, one token): the PLE rows are only ISSUED here (the SSD reads run on the reader's thread) and collected just before the segment that holds the PLE layer, so the

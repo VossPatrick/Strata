@@ -155,6 +155,52 @@ uint64_t EngramExtension::schema_key_v2(const int32_t* vals, int n) {
     return splitmix64(acc ^ (static_cast<uint64_t>(n) * kGolden));
 }
 
+bool EngramExtension::load_inject(const std::string& path, std::string& err) {
+    inject_loaded_ = false; inj_buckets_ = 0; inj_dim_ = 0; inj_gate_ = 0.0f; inj_vec_.clear();
+    if (path.empty()) return true;
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) { err = "engram inject: cannot open " + path; return false; }
+    char magic[8];
+    if (!read_exact(f, magic, 8) || std::memcmp(magic, "ORBXINJ1", 8) != 0) {
+        std::fclose(f); err = "engram inject: bad magic in " + path; return false;
+    }
+    uint32_t version = 0, buckets = 0, dim = 0;
+    float gate = 0.0f;
+    if (!read_u32(f, version) || !read_u32(f, buckets) || !read_u32(f, dim) || !read_f32(f, gate) ||
+        version != 1 || buckets == 0 || buckets > (1u << 20) || dim == 0 || dim > (1u << 16)) {
+        std::fclose(f); err = "engram inject: bad header in " + path; return false;
+    }
+    inj_vec_.resize(static_cast<size_t>(buckets) * static_cast<size_t>(dim));
+    for (size_t i = 0; i < inj_vec_.size(); ++i) {
+        if (!read_f32(f, inj_vec_[i])) {
+            std::fclose(f); inj_vec_.clear(); err = "engram inject: truncated payload"; return false;
+        }
+    }
+    std::fclose(f);
+    inj_buckets_ = static_cast<int>(buckets); inj_dim_ = static_cast<int>(dim); inj_gate_ = gate;
+    inject_loaded_ = true;
+    return true;
+}
+
+bool EngramExtension::compute_hidden_inject(const int32_t hist8[8], const int32_t* ids, int N, int HD,
+                                            std::vector<float>& out) const {
+    if (!inject_loaded_ || inj_dim_ != HD || N <= 0 || !ids) return false;
+    out.resize(static_cast<size_t>(N) * static_cast<size_t>(HD));
+    int32_t ctx[8];
+    for (int k = 0; k < 8; ++k) ctx[k] = hist8[k];
+    for (int i = 0; i < N; ++i) {
+        for (int k = 0; k < 7; ++k) ctx[k] = ctx[k + 1];
+        ctx[7] = ids[i];
+        const uint64_t key = schema_key_v2(ctx, 8);
+        const int b = static_cast<int>(key % static_cast<uint64_t>(inj_buckets_));
+        const float* src = inj_vec_.data() + static_cast<size_t>(b) * static_cast<size_t>(HD);
+        float* dst = out.data() + static_cast<size_t>(i) * static_cast<size_t>(HD);
+        const float g = inj_gate_;
+        for (int d = 0; d < HD; ++d) dst[d] = src[d] * g;
+    }
+    return true;
+}
+
 bool EngramExtension::load(const std::string& path, const std::string& mode_override,
                            float embed_alpha_override, float logit_alpha_override, std::string& err) {
     loaded_ = false;
