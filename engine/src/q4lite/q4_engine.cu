@@ -1975,6 +1975,13 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             if (!okc) {
                 err = "engram inject2: compute failed (non-finite delta or dimension mismatch)"; eng_inj_ok = false; return;
             }
+            // R22: optional targeted answer/last-token intervention for adapters:
+            // STRATA_ENGRAM_ADAPTER_LAST_ONLY=1 activates only the last token of each
+            // forward call (prefill: last prompt token -> first answer decision; decode:
+            // the generated token itself). Default off keeps the previous all-token behavior.
+            if (I.engram->adapter_loaded() && std::getenv("STRATA_ENGRAM_ADAPTER_LAST_ONLY") != nullptr) {
+                for (int i = 0; i < N; ++i) I.inj_active_host[static_cast<size_t>(i)] = (i == N - 1) ? 1 : 0;
+            }
             if (!cu_ok(cudaMemcpyAsync(I.d_inj, I.inj_host.data(), static_cast<size_t>(N) * HD * sizeof(float), cudaMemcpyHostToDevice, st), "engram inject2 delta H2D", err) ||
                 !cu_ok(cudaMemcpyAsync(I.d_inj_active, I.inj_active_host.data(), static_cast<size_t>(N), cudaMemcpyHostToDevice, st), "engram inject2 active H2D", err)) { eng_inj_ok = false; return; }
             k_engram_inject_hidden_masked<<<static_cast<unsigned>(blocks), static_cast<unsigned>(threads), 0, st>>>(I.h, I.d_inj, I.d_inj_active, N, static_cast<int>(HD));
