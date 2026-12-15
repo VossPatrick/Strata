@@ -38,13 +38,29 @@ public:
               float embed_alpha_override, float logit_alpha_override, std::string& err);
 
     bool load_inject(const std::string& path, std::string& err);
+    bool load_inject2(const std::string& path, std::string& err);
     bool inject_loaded() const { return inject_loaded_; }
+    bool inject2_loaded() const { return inject2_loaded_; }
     int inject_dim() const { return inj_dim_; }
     int inject_buckets() const { return inj_buckets_; }
     float inject_gate() const { return inj_gate_; }
     bool compute_hidden_inject(const int32_t hist8[8], const int32_t* ids, int N, int HD,
                                std::vector<float>& out) const;
-    bool enabled() const { return (loaded_ && mode_mask_ != 0) || inject_loaded_; }
+    // ORBXINJ2: verified exact-key lookup (full key compare, never hash-only) and
+    // factorized low-rank residual delta[i,d] = gate * sum_r coeff[r] * B[r,d].
+    // active[i] is 1 only for exact hits with a non-zero delta; all other rows are
+    // left untouched by the engine kernel (byte-exact miss/zero parity).
+    bool compute_hidden_inject2(const int32_t hist8[8], const int32_t* ids, int N, int HD,
+                                std::vector<float>& deltas, std::vector<uint8_t>& active) const;
+    bool inject2_any_active() const { return inject2_loaded_; }
+    uint64_t inject2_hits() const { return inj2_hits_; }
+    uint64_t inject2_misses() const { return inj2_misses_; }
+    uint64_t inject2_active_rows() const { return inj2_active_; }
+    uint32_t inject2_site_layer() const { return inj2_site_layer_; }
+    uint32_t inject2_site_slot() const { return inj2_site_slot_; }
+    uint32_t inject2_rank() const { return inj2_rank_; }
+    uint32_t inject2_key_len() const { return inj2_key_len_; }
+    bool enabled() const { return (loaded_ && mode_mask_ != 0) || inject_loaded_ || inject2_loaded_; }
     bool embed_active() const { return loaded_ && enabled() && (mode_mask_ & 1u) != 0 && embed_alpha_ != 0.0f; }
     bool logit_active() const { return loaded_ && enabled() && (mode_mask_ & 2u) != 0 && logit_alpha_ != 0.0f; }
     const std::string& path() const { return path_; }
@@ -106,10 +122,32 @@ private:
     // ORBXENG4 hidden-state injection payload (separate ORBXINJ1 parameter file):
     // per relation-bucket vector in R^HD times a scalar gate, added after the PLE block.
     bool inject_loaded_ = false;
+    bool inject2_loaded_ = false;
     int inj_buckets_ = 0;
     int inj_dim_ = 0;
     float inj_gate_ = 0.0f;
     std::vector<float> inj_vec_;
+    // ORBXINJ2: verified exact-key relation lookup + low-rank factorized residual
+    struct Inj2Entry {
+        uint64_t scope = 0;
+        uint32_t schema = 0;
+        uint32_t flags = 0;
+        uint64_t provenance = 0;
+        float gate = 0.0f;
+        uint32_t known_mask = 0;
+        uint32_t tokens[8] = {};
+        std::vector<float> coeff;
+        uint64_t hash = 0;
+    };
+    uint32_t inj2_key_len_ = 0, inj2_rank_ = 0, inj2_dim_ = 0;
+    uint32_t inj2_site_layer_ = 0, inj2_site_slot_ = 0, inj2_dtype_ = 0;
+    uint64_t inj2_scope_ = 0, inj2_schema_ = 0;
+    uint64_t inj2_model_hash_ = 0, inj2_ple_hash_ = 0, inj2_tokenizer_hash_ = 0, inj2_payload_hash_ = 0;
+    uint32_t inj2_bucket_mask_ = 0;
+    std::vector<float> inj2_basis_;       // [rank * dim], rank-major
+    std::vector<Inj2Entry> inj2_entries_;
+    std::vector<std::vector<size_t>> inj2_buckets_;
+    static uint64_t inj2_hash(uint64_t scope, uint32_t schema, uint32_t key_len, const uint32_t* tokens);
     int n_features_ = 0;
     int n_schemas_ = 0;
     std::vector<std::vector<Entry>> schemas_;
@@ -122,6 +160,7 @@ private:
     mutable uint64_t c_embed_calls_ = 0, c_embed_positions_ = 0, c_embed_rows_ = 0;
     mutable uint64_t c_logit_rows_ = 0, c_logit_hits_ = 0, c_logit_misses_ = 0, c_logit_modified_ = 0;
     mutable uint64_t c_logit_token_oob_ = 0;
+    mutable uint64_t inj2_hits_ = 0, inj2_misses_ = 0, inj2_active_ = 0;
     mutable bool reported_ = false;
 };
 

@@ -61,6 +61,11 @@ bool read_exact(FILE* f, void* dst, size_t n) {
 bool read_u32(FILE* f, uint32_t& v) { return read_exact(f, &v, 4); }
 bool read_u64(FILE* f, uint64_t& v) { return read_exact(f, &v, 8); }
 bool read_f32(FILE* f, float& v) { return read_exact(f, &v, 4); }
+bool read_exact_from(const uint8_t*& p, void* dst, size_t n) {
+    std::memcpy(dst, p, n);
+    p += n;
+    return true;
+}
 int parse_mode(const std::string& s) {
     if (s.empty()) return -1;
     if (s == "off" || s == "0" || s == "none") return 0;
@@ -155,13 +160,173 @@ uint64_t EngramExtension::schema_key_v2(const int32_t* vals, int n) {
     return splitmix64(acc ^ (static_cast<uint64_t>(n) * kGolden));
 }
 
+uint64_t EngramExtension::inj2_hash(uint64_t scope, uint32_t schema, uint32_t key_len, const uint32_t* tokens) {
+    uint64_t h = splitmix64(0x4f4258494e4a3201ull ^ (scope * 0x9E3779B97F4A7C15ull) ^
+                            (static_cast<uint64_t>(schema) * 0xC2B2AE3D27D4EB4Full));
+    for (uint32_t i = 0; i < key_len; ++i) {
+        h = splitmix64((h ^ static_cast<uint64_t>(tokens[i])) +
+                       static_cast<uint64_t>(i + 1) * 0x9E3779B97F4A7C15ull + 0xC2B2AE3D27D4EB4Full);
+    }
+    return splitmix64(h ^ (static_cast<uint64_t>(key_len) * 0x165667B19E3779F9ull));
+}
+
+bool EngramExtension::load_inject2(const std::string& path, std::string& err) {
+    inject2_loaded_ = false;
+    inj2_key_len_ = inj2_rank_ = inj2_dim_ = 0;
+    inj2_basis_.clear(); inj2_entries_.clear(); inj2_buckets_.clear();
+    auto fail = [&](const std::string& msg) { err = "engram inject2: " + msg + " in " + path; return false; };
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return fail("cannot open");
+    char magic[8];
+    if (!read_exact(f, magic, 8) || std::memcmp(magic, "ORBXINJ2", 8) != 0) {
+        std::fclose(f); return fail("bad magic");
+    }
+    uint32_t version = 0, header_bytes = 0, key_len = 0, rank = 0, dim = 0, n_entries = 0;
+    uint32_t dtype = 0, site_layer = 0, site_slot = 0, flags = 0;
+    uint64_t scope = 0, model_hash = 0, ple_hash = 0, tok_hash = 0, payload_hash = 0;
+    uint32_t schema = 0, reserved0 = 0;
+    bool ok = read_u32(f, version) && read_u32(f, header_bytes) && read_u32(f, key_len) && read_u32(f, rank) &&
+              read_u32(f, dim) && read_u32(f, n_entries) && read_u32(f, dtype) && read_u32(f, site_layer) &&
+              read_u32(f, site_slot) && read_u32(f, flags) && read_u64(f, scope) && read_u32(f, schema) &&
+              read_u32(f, reserved0) && read_u64(f, model_hash) && read_u64(f, ple_hash) && read_u64(f, tok_hash) &&
+              read_u64(f, payload_hash);
+    if (!ok) { std::fclose(f); return fail("truncated header"); }
+    if (version != 2 || header_bytes != 96) { std::fclose(f); return fail("bad version/header size"); }
+    if (key_len < 1 || key_len > 8) { std::fclose(f); return fail("key_len must be 1..8"); }
+    if (rank < 1 || rank > 64) { std::fclose(f); return fail("rank must be 1..64"); }
+    if (dim < 1 || dim > 65536) { std::fclose(f); return fail("dim out of range"); }
+    if (n_entries < 1 || n_entries > 1000000u) { std::fclose(f); return fail("n_entries out of range"); }
+    if (dtype != 0) { std::fclose(f); return fail("unsupported dtype (only 0=fp32)"); }
+    if (site_layer > 255) { std::fclose(f); return fail("site_layer out of range"); }
+    if (site_slot != 0) { std::fclose(f); return fail("unsupported site_slot (only 0=post-PLE)"); }
+    if (flags != 0 || reserved0 != 0) { std::fclose(f); return fail("non-zero reserved header fields"); }
+    const uint64_t per_entry = 36ull + 4ull * key_len + 4ull * rank;
+    const uint64_t basis_bytes = 4ull * dim * rank;
+    const uint64_t payload_bytes = basis_bytes + per_entry * static_cast<uint64_t>(n_entries);
+    if (payload_bytes > (512ull << 20)) { std::fclose(f); return fail("payload exceeds 512 MiB cap"); }
+    std::vector<uint8_t> payload(static_cast<size_t>(payload_bytes));
+    if (payload_bytes > 0 && std::fread(payload.data(), 1, payload.size(), f) != payload.size()) {
+        std::fclose(f); return fail("truncated payload");
+    }
+    uint8_t extra = 0;
+    if (std::fread(&extra, 1, 1, f) != 0) { std::fclose(f); return fail("trailing bytes after payload"); }
+    std::fclose(f);
+    uint64_t fnv = 14695981039346656037ull;
+    for (uint8_t b : payload) { fnv ^= b; fnv *= 1099511628211ull; }
+    if (fnv != payload_hash) return fail("payload hash mismatch");
+    const uint8_t* p = payload.data();
+    inj2_basis_.resize(static_cast<size_t>(rank) * static_cast<size_t>(dim));
+    std::memcpy(inj2_basis_.data(), p, static_cast<size_t>(basis_bytes));
+    p += basis_bytes;
+    for (float v : inj2_basis_) {
+        if (!std::isfinite(v)) return fail("non-finite basis value");
+    }
+    std::vector<Inj2Entry> entries(n_entries);
+    for (uint32_t i = 0; i < n_entries; ++i) {
+        Inj2Entry e;
+        ok = read_exact_from(p, &e.scope, 8) && read_exact_from(p, &e.schema, 4) &&
+             read_exact_from(p, &e.flags, 4) && read_exact_from(p, &e.provenance, 8) &&
+             read_exact_from(p, &e.gate, 4);
+        uint32_t reserved_f = 0;
+        ok = ok && read_exact_from(p, &reserved_f, 4) && read_exact_from(p, &e.known_mask, 4);
+        for (uint32_t k = 0; k < key_len; ++k) ok = ok && read_exact_from(p, &e.tokens[k], 4);
+        e.coeff.resize(rank);
+        for (uint32_t r = 0; r < rank; ++r) ok = ok && read_exact_from(p, &e.coeff[r], 4);
+        if (!ok) return fail("entry parse overflow");
+        if (e.scope != scope || e.schema != schema) return fail("entry scope/schema mismatch");
+        if (e.flags != 1u) return fail("entry not admitted (flags != 1)");
+        if (reserved_f != 0) return fail("entry reserved field non-zero");
+        if (e.known_mask != ((key_len >= 32) ? 0xffffffffu : ((1u << key_len) - 1u))) return fail("entry known_mask not complete");
+        if (!std::isfinite(e.gate)) return fail("non-finite entry gate");
+        for (uint32_t k = 0; k < key_len; ++k) {
+            if (static_cast<int32_t>(e.tokens[k]) < 0) return fail("negative token id");
+        }
+        for (float c : e.coeff) { if (!std::isfinite(c)) return fail("non-finite coefficient"); }
+        e.hash = inj2_hash(scope, schema, key_len, e.tokens);
+        entries[i] = std::move(e);
+    }
+    std::sort(entries.begin(), entries.end(), [&](const Inj2Entry& a, const Inj2Entry& b) {
+        for (uint32_t k = 0; k < key_len; ++k) if (a.tokens[k] != b.tokens[k]) return a.tokens[k] < b.tokens[k];
+        return false;
+    });
+    for (size_t i = 1; i < entries.size(); ++i) {
+        if (std::memcmp(entries[i - 1].tokens, entries[i].tokens, key_len * sizeof(uint32_t)) == 0)
+            return fail("duplicate key conflict");
+    }
+    uint32_t bucket_count = 64;
+    while (bucket_count < 2u * n_entries && bucket_count < (1u << 22)) bucket_count <<= 1;
+    inj2_buckets_.assign(bucket_count, {});
+    for (size_t i = 0; i < entries.size(); ++i) inj2_buckets_[entries[i].hash & (bucket_count - 1)].push_back(i);
+    inj2_entries_ = std::move(entries);
+    inj2_key_len_ = key_len; inj2_rank_ = rank; inj2_dim_ = dim;
+    inj2_site_layer_ = site_layer; inj2_site_slot_ = site_slot; inj2_dtype_ = dtype;
+    inj2_scope_ = scope; inj2_schema_ = schema;
+    inj2_model_hash_ = model_hash; inj2_ple_hash_ = ple_hash; inj2_tokenizer_hash_ = tok_hash;
+    inj2_payload_hash_ = payload_hash; inj2_bucket_mask_ = bucket_count - 1;
+    inj2_hits_ = inj2_misses_ = inj2_active_ = 0;
+    inj_dim_ = static_cast<int>(dim);
+    inject2_loaded_ = true;
+    return true;
+}
+
+bool EngramExtension::compute_hidden_inject2(const int32_t hist8[8], const int32_t* ids, int N, int HD,
+                                             std::vector<float>& deltas, std::vector<uint8_t>& active) const {
+    if (!inject2_loaded_ || static_cast<uint32_t>(HD) != inj2_dim_ || N <= 0 || !ids) return false;
+    deltas.assign(static_cast<size_t>(N) * static_cast<size_t>(HD), 0.0f);
+    active.assign(static_cast<size_t>(N), 0);
+    uint32_t ctx[8] = {};
+    for (uint32_t k = 0; k < inj2_key_len_; ++k) {
+        const int32_t v = hist8[8 - inj2_key_len_ + k];
+        ctx[k] = static_cast<uint32_t>(v);
+    }
+    for (int i = 0; i < N; ++i) {
+        if (inj2_key_len_ > 1) std::memmove(ctx, ctx + 1, (inj2_key_len_ - 1) * sizeof(uint32_t));
+        if (ids[i] < 0) {
+            ctx[inj2_key_len_ - 1] = 0xffffffffu;
+            ++inj2_misses_;
+            continue;
+        }
+        ctx[inj2_key_len_ - 1] = static_cast<uint32_t>(ids[i]);
+        const uint64_t h = inj2_hash(inj2_scope_, static_cast<uint32_t>(inj2_schema_), inj2_key_len_, ctx);
+        const Inj2Entry* hit = nullptr;
+        for (size_t idx : inj2_buckets_[h & inj2_bucket_mask_]) {
+            const Inj2Entry& e = inj2_entries_[idx];
+            if (e.hash == h && std::memcmp(e.tokens, ctx, inj2_key_len_ * sizeof(uint32_t)) == 0) {
+                hit = &e;
+                break;
+            }
+        }
+        if (!hit) { ++inj2_misses_; continue; }
+        ++inj2_hits_;
+        bool any_c = false;
+        for (uint32_t r = 0; r < inj2_rank_; ++r) if (hit->gate * hit->coeff[r] != 0.0f) any_c = true;
+        if (!any_c) continue;
+        float* dst = deltas.data() + static_cast<size_t>(i) * static_cast<size_t>(HD);
+        for (uint32_t r = 0; r < inj2_rank_; ++r) {
+            const float c = hit->gate * hit->coeff[r];
+            if (c == 0.0f) continue;
+            const float* b = inj2_basis_.data() + static_cast<size_t>(r) * static_cast<size_t>(HD);
+            for (int d = 0; d < HD; ++d) dst[d] += c * b[d];
+        }
+        bool nonzero = false;
+        for (int d = 0; d < HD; ++d) {
+            if (!std::isfinite(dst[d])) return false;
+            if (dst[d] != 0.0f) nonzero = true;
+        }
+        if (nonzero) { active[i] = 1; ++inj2_active_; }
+    }
+    return true;
+}
+
 bool EngramExtension::load_inject(const std::string& path, std::string& err) {
-    inject_loaded_ = false; inj_buckets_ = 0; inj_dim_ = 0; inj_gate_ = 0.0f; inj_vec_.clear();
+    inject_loaded_ = false; inject2_loaded_ = false; inj_buckets_ = 0; inj_dim_ = 0; inj_gate_ = 0.0f; inj_vec_.clear();
     if (path.empty()) return true;
     FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) { err = "engram inject: cannot open " + path; return false; }
     char magic[8];
-    if (!read_exact(f, magic, 8) || std::memcmp(magic, "ORBXINJ1", 8) != 0) {
+    if (!read_exact(f, magic, 8)) { std::fclose(f); err = "engram inject: short magic in " + path; return false; }
+    if (std::memcmp(magic, "ORBXINJ2", 8) == 0) { std::fclose(f); return load_inject2(path, err); }
+    if (std::memcmp(magic, "ORBXINJ1", 8) != 0) {
         std::fclose(f); err = "engram inject: bad magic in " + path; return false;
     }
     uint32_t version = 0, buckets = 0, dim = 0;
@@ -530,8 +695,16 @@ bool EngramExtension::apply_logits_v2(const int32_t hist8[8], const int32_t* ids
 }
 
 void EngramExtension::report() const {
-    if (reported_ || !loaded_) return;
+    if (reported_) return;
     reported_ = true;
+    if (inject2_loaded_) {
+        std::fprintf(stderr,
+                     "q4lite engram: ORBXINJ2 lookups hits=%llu misses=%llu active_rows=%llu rank=%u key_len=%u site_layer=%u site_slot=%u\n",
+                     static_cast<unsigned long long>(inj2_hits_), static_cast<unsigned long long>(inj2_misses_),
+                     static_cast<unsigned long long>(inj2_active_), inj2_rank_, inj2_key_len_, inj2_site_layer_,
+                     inj2_site_slot_);
+    }
+    if (!loaded_) return;
     std::fprintf(stderr,
                  "q4lite engram: bank=%s entries=%u cap=%u mode=%d embed_alpha=%g logit_alpha=%g | "
                  "embed calls=%llu positions=%llu rows=%llu | logit rows=%llu hits=%llu misses=%llu modified=%llu oob=%llu\n",
