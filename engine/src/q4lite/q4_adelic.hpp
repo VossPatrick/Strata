@@ -28,4 +28,13 @@ bool causal_proof_load(const std::string& path, std::string& err);
 bool causal_proof_loaded();
 bool causal_proof_admit(unsigned long long prompt_fnv, const std::string& var,
                         unsigned long long value, std::string& err);
+// R34: ORBXEXP1/CRN-style causal utility gate (standalone verifier; recomputes the
+// validation-only threshold under risk cap, rejects test-split/harmful/unverified
+// records, requires confidence >= threshold and harm == 0 for admission).
+void causal_exp_clear();
+bool causal_exp_load(const std::string& path, std::string& err);
+bool causal_exp_loaded();
+bool causal_exp_admit(unsigned long long prompt_fnv, const std::string& var,
+                      unsigned long long value, std::string& err);
+float causal_exp_threshold();
 }}

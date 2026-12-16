@@ -73,6 +73,7 @@ struct Opts {
     std::string causal_solve;        // --causal-solve FILE: native M2/A4 causal visible-prefix trace + A0 certificates
     std::string causal_projection;   // --causal-projection FILE: R29/R33 serve feature->adapter-coeff projection (rank features [mode], then features lines)
     std::string causal_proof;        // --causal-proof-ledger FILE: R33 ORBXPROOF1 admission gate for CAUSAL facts
+    std::string causal_utility;      // --causal-utility-ledger FILE: R34 ORBXEXP1/CRN utility gate for CAUSAL facts
     std::string draft_kind, dflash2, draft_vocab, draft_tap, draft_fallback, lookup_sizes;
     float draft_conf = -1.0f;           // --draft-conf F (default 0.35 on sm_120 under STRATA_BW_Q4=1, else 0.0)
     int df2_tree_n = -1;                // --tree 0|1 or window width (-1 = auto 16 when bw::tree16_on else 8)
@@ -273,6 +274,7 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--causal-solve") o.causal_solve = next();
         else if (a == "--causal-projection") o.causal_projection = next();
         else if (a == "--causal-proof-ledger") o.causal_proof = next();
+        else if (a == "--causal-utility-ledger") o.causal_utility = next();
         else if (a == "--loop" || a == "--loop-passes") o.loop_passes = std::atoi(next());   // (--loop-passes / --loop-adapter: the names the other engines and the app use)
         else if (a == "--loop-file" || a == "--loop-adapter") o.loop_file = next();
         else if (a == "--loop-coda") o.loop_coda = next();
@@ -931,6 +933,12 @@ int main(int argc, char** argv) {
             if (!strata::q4lite::causal_proof_load(o.causal_proof, perr)) { std::fprintf(stderr, "%s\n", perr.c_str()); return 1; }
             sc.causal_proof_required = true;
             std::fprintf(stderr, "q4lite serve: causal proof ledger loaded (%s)\n", o.causal_proof.c_str());
+        }
+        if (!o.causal_utility.empty()) {
+            std::string uerr;
+            if (!strata::q4lite::causal_exp_load(o.causal_utility, uerr)) { std::fprintf(stderr, "%s\n", uerr.c_str()); return 1; }
+            sc.causal_utility_required = true;
+            std::fprintf(stderr, "q4lite serve: causal utility ledger loaded threshold=%.6g (%s)\n", static_cast<double>(strata::q4lite::causal_exp_threshold()), o.causal_utility.c_str());
         }
         sc.loop_passes = eo.loop_passes;
         sc.chunk = o.max_tokens;

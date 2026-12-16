@@ -72,6 +72,7 @@ struct ServeCfg {
     int causal_rank = 0, causal_features = 0, causal_mode = 0;
     std::vector<float> causal_W;                      // [features * rank]
     bool causal_proof_required = false;               // --causal-proof-ledger was provided: admit via ORBXPROOF1
+    bool causal_utility_required = false;             // --causal-utility-ledger was provided: admit via ORBXEXP1/CRN gate
 };
 
 namespace serve_detail {
@@ -514,6 +515,12 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                         if (causal_proof_admit(hnow, causal_var, val, perr)) proof = "ORBXPROOF1_ADMITTED";
                         else { causal_abstain(perr.c_str(), hnow, 1); feat_ok = false; abstained = true; }
                     }
+                    std::string utility = "NONE";
+                    if (feat_ok && cfg.causal_utility_required) {
+                        std::string uerr;
+                        if (causal_exp_admit(hnow, causal_var, val, uerr)) utility = "CRN_UTIL_ADMITTED";
+                        else { causal_abstain(uerr.c_str(), hnow, 1); feat_ok = false; abstained = true; }
+                    }
                     if (!feat_ok) {
                         if (!abstained) {
                             if (cfg.causal_mode != 0 && cfg.causal_mode != 1) causal_abstain("unsupported_causal_feature_mode", hnow, 1);
@@ -531,8 +538,8 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                         if (E.set_engram_adapter_coeff(coeff, serr)) {
                             std::string cs;
                             for (size_t r = 0; r < coeff.size(); ++r) { char b2[40]; std::snprintf(b2, sizeof b2, "%s%.6g", r ? "," : "", static_cast<double>(coeff[r])); cs += b2; }
-                            std::fprintf(stderr, "q4lite engram causal: hit=1 prefix_match=1 var=%s value=%llu mode=%d layer=39 site=last_prompt_token gate=1 active_rows=1 proof=%s prefix_fnv=%016llx coeff=[%s]\n",
-                                         causal_var.c_str(), val, cfg.causal_mode, proof.c_str(), static_cast<unsigned long long>(hnow), cs.c_str());
+                            std::fprintf(stderr, "q4lite engram causal: hit=1 prefix_match=1 var=%s value=%llu mode=%d layer=39 site=last_prompt_token gate=1 active_rows=1 proof=%s utility=%s utility_threshold=%.6g prefix_fnv=%016llx coeff=[%s]\n",
+                                         causal_var.c_str(), val, cfg.causal_mode, proof.c_str(), utility.c_str(), static_cast<double>(causal_exp_threshold()), static_cast<unsigned long long>(hnow), cs.c_str());
                         } else causal_abstain(serr.c_str(), hnow, 1);
                     }
                 } else causal_abstain(cerr.empty() ? "unknown_value" : cerr.c_str(), hnow, 1);

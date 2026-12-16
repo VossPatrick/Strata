@@ -4,6 +4,7 @@
 // kernel cardinality, particular witness and kernel generators; no hash-only checks.
 // Native path: q4_main --adelic-solve FILE; no GPU/model required.
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
@@ -1107,6 +1108,128 @@ bool causal_proof_admit(unsigned long long prompt_fnv, const std::string& var,
         if (std::memcmp(f.tokens, key, sizeof key) == 0) { err.clear(); return true; }
     }
     err = "proof_fact_not_admitted";
+    return false;
+}
+
+namespace {
+struct CausalExpRec {
+    uint64_t provenance = 0;
+    uint32_t schema = 0, key_len = 0;
+    uint32_t tokens[8] = {};
+    float confidence = 0.0f, gain = 0.0f;
+    uint8_t harm = 0, split = 0, verifier = 0, rflags = 0;
+};
+struct CausalExpState {
+    bool loaded = false;
+    uint64_t scope = 0;
+    float threshold = 0.0f;
+    std::vector<CausalExpRec> recs;
+};
+CausalExpState g_causal_exp;
+}
+
+void causal_exp_clear() { g_causal_exp = CausalExpState(); }
+bool causal_exp_loaded() { return g_causal_exp.loaded; }
+float causal_exp_threshold() { return g_causal_exp.threshold; }
+
+bool causal_exp_load(const std::string& path, std::string& err) {
+    causal_exp_clear();
+    auto fail = [&](const std::string& msg) { causal_exp_clear(); err = "causal utility-ledger: " + msg + " in " + path; return false; };
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return fail("cannot open");
+    if (std::fseek(f, 0, SEEK_END) != 0) { std::fclose(f); return fail("seek failed"); }
+    long sz = std::ftell(f);
+    if (sz < 100 || sz > (512L << 20)) { std::fclose(f); return fail("bad file size"); }
+    if (std::fseek(f, 0, SEEK_SET) != 0) { std::fclose(f); return fail("seek failed"); }
+    std::vector<uint8_t> buf(static_cast<size_t>(sz));
+    if (std::fread(buf.data(), 1, buf.size(), f) != buf.size()) { std::fclose(f); return fail("short read"); }
+    std::fclose(f);
+    if (std::memcmp(buf.data(), "ORBXEXP1", 8) != 0) return fail("bad magic");
+    const uint8_t* p = buf.data() + 8;
+    const uint8_t* end = buf.data() + buf.size();
+    auto rd32 = [&](uint32_t& v) -> bool { if (end - p < 4) return false; std::memcpy(&v, p, 4); p += 4; return true; };
+    auto rdf32 = [&](float& v) -> bool { if (end - p < 4) return false; std::memcpy(&v, p, 4); p += 4; return true; };
+    auto rd64 = [&](uint64_t& v) -> bool { if (end - p < 8) return false; std::memcpy(&v, p, 8); p += 8; return true; };
+    uint32_t version = 0, header_bytes = 0, n_records = 0, flags = 0, res0 = 0, n_sel = 0, res2 = 0;
+    float threshold = 0.0f, risk_cap = 0.0f, sel_gain = 0.0f, sel_harm = 0.0f;
+    uint64_t scope = 0, mh = 0, ph = 0, th = 0, payload_hash = 0;
+    bool ok = rd32(version) && rd32(header_bytes) && rd32(n_records) && rd32(flags) && rd32(res0) &&
+              rdf32(threshold) && rdf32(risk_cap) && rdf32(sel_gain) && rdf32(sel_harm) &&
+              rd32(n_sel) && rd32(res2) && rd64(scope) && rd64(mh) && rd64(ph) && rd64(th) && rd64(payload_hash);
+    if (!ok) return fail("truncated header");
+    if (version != 1 || header_bytes != 92 || flags != 0 || res0 != 0 || res2 != 0) return fail("bad version/header/reserved");
+    if (scope != 0xCA05A1ULL) return fail("scope mismatch");
+    if (mh == 0 || ph == 0 || th == 0) return fail("zero identity hash");
+    if (n_records < 1 || n_records > 1000000u) return fail("n_records out of range");
+    if (!std::isfinite(threshold) || !std::isfinite(risk_cap) || risk_cap < 0.0f || risk_cap > 1.0f ||
+        !std::isfinite(sel_gain) || !std::isfinite(sel_harm)) return fail("bad calibration header values");
+    const uint64_t rec_size = 60ull, payload_bytes = rec_size * n_records;
+    if (static_cast<uint64_t>(end - p) != payload_bytes) return fail("payload length mismatch");
+    uint64_t fnv = 14695981039346656037ull;
+    for (const uint8_t* q = p; q < end; ++q) { fnv ^= *q; fnv *= 1099511628211ull; }
+    if (fnv != payload_hash) return fail("payload hash mismatch");
+    std::vector<CausalExpRec> recs(n_records);
+    for (uint32_t i = 0; i < n_records; ++i) {
+        CausalExpRec& r = recs[i];
+        ok = rd64(r.provenance) && rd32(r.schema) && rd32(r.key_len);
+        for (int k = 0; k < 8; ++k) ok = ok && rd32(r.tokens[k]);
+        ok = ok && rdf32(r.confidence) && rdf32(r.gain);
+        if (!ok || end - p < 4) return fail("truncated record");
+        r.harm = *p++; r.split = *p++; r.verifier = *p++; r.rflags = *p++;
+        if (r.provenance == 0 || r.key_len < 1 || r.key_len > 8) return fail("invalid record header");
+        for (int k = static_cast<int>(r.key_len); k < 8; ++k) if (r.tokens[k] != 0) return fail("non-zero token padding");
+        if (!std::isfinite(r.confidence) || !std::isfinite(r.gain) || r.confidence < 0.0f || r.confidence > 1.0f)
+            return fail("invalid confidence/gain");
+        if (r.harm > 1 || r.split > 2 || r.verifier > 1 || r.rflags != 0) return fail("invalid record enum/flags");
+        if (r.verifier != 1) return fail("unverified experience record rejected");
+        if (r.split == 2) return fail("test-split/final-test record rejected");
+        for (uint32_t j = 0; j < i; ++j) {
+            const CausalExpRec& orec = recs[j];
+            if (orec.provenance == r.provenance && orec.schema == r.schema && orec.key_len == r.key_len &&
+                std::memcmp(orec.tokens, r.tokens, r.key_len * 4) == 0) return fail("duplicate experience record");
+        }
+    }
+    std::vector<float> ths; ths.push_back(0.0f);
+    for (const auto& r : recs) if (r.split == 1) ths.push_back(r.confidence);
+    std::sort(ths.begin(), ths.end()); ths.erase(std::unique(ths.begin(), ths.end()), ths.end());
+    bool have = false; float best_th = 0.0f, best_gain = 0.0f, best_harm = 0.0f; uint32_t best_n = 0;
+    for (float thv : ths) {
+        double gsum = 0.0; uint32_t cnt = 0, harms = 0;
+        for (const auto& r : recs) if (r.split == 1 && r.confidence >= thv) { gsum += r.gain; ++cnt; harms += r.harm; }
+        if (cnt == 0) continue;
+        const double mg = gsum / cnt, hr = static_cast<double>(harms) / cnt;
+        if (mg > 0.0 && hr <= risk_cap) {
+            if (!have || thv > best_th + 1e-6f || (std::fabs(thv - best_th) <= 1e-6f && mg > best_gain)) {
+                have = true; best_th = thv; best_gain = static_cast<float>(mg); best_n = cnt; best_harm = static_cast<float>(hr);
+            }
+        }
+    }
+    if (!have) return fail("no validation-only threshold satisfies risk cap and positive gain");
+    if (std::fabs(threshold - best_th) > 1e-5f || std::fabs(sel_gain - best_gain) > 1e-4f ||
+        std::fabs(sel_harm - best_harm) > 1e-4f || n_sel != best_n)
+        return fail("threshold calibration mismatch against validation-only recomputation");
+    g_causal_exp.loaded = true; g_causal_exp.scope = scope; g_causal_exp.threshold = best_th; g_causal_exp.recs = std::move(recs);
+    err.clear();
+    return true;
+}
+
+bool causal_exp_admit(unsigned long long prompt_fnv, const std::string& var,
+                      unsigned long long, std::string& err) {
+    if (!g_causal_exp.loaded) { err = "utility_ledger_not_loaded"; return false; }
+    uint32_t fh = 2166136261u;
+    for (unsigned char c : var) { fh ^= c; fh *= 16777619u; }
+    uint32_t key[3] = { static_cast<uint32_t>(prompt_fnv & 0xffffffffULL),
+                        static_cast<uint32_t>((prompt_fnv >> 32) & 0xffffffffULL), fh };
+    const uint32_t schema = 0x00CA05A1u;
+    for (const auto& r : g_causal_exp.recs) {
+        if (r.schema != schema || r.key_len != 3 || std::memcmp(r.tokens, key, sizeof key) != 0) continue;
+        if (r.split != 1) { err = "utility_record_not_validation_split"; return false; }
+        if (r.harm != 0) { err = "utility_record_harmful"; return false; }
+        if (r.confidence < g_causal_exp.threshold - 1e-6f) { err = "utility_record_below_threshold"; return false; }
+        err.clear();
+        return true;
+    }
+    err = "utility_record_not_found";
     return false;
 }
 
