@@ -99,6 +99,8 @@ public:
     void set_prehead_goal(const float* goal, float lambda);
     void clear_prehead_goal();
     bool last_prehead(std::vector<float>& out, std::string& err);
+    // ORBIS-NAVIGATE abstain path: compute greedy token from a candidate pre-head vector z (D floats, true domain before FWHT) with the frozen output head.
+    bool prehead_argmax(const float* z_host, int* out_tok, std::string& err);
     // the owner's Loop (opt.loop_passes >= 2): true = the next forward() calls run the stock single pass (--serve: a request with loop_passes=1).  Change it only on an empty context (reset()).
     void set_loop_bypass(bool b);
     bool set_engram_adapter_coeff(const std::vector<float>& coeff, std::string& err);

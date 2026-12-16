@@ -74,6 +74,7 @@ int mtp_autorollout_steps = 0;
 std::string navigate_gamma_file, navigate_goal = "sum", navigate_out;   // ORBIS-JEPA R51 supplement: causal G_gamma_sum -> pre-head NAVIGATE intervention
 int navigate_gen = 32;
 float navigate_lambda = 0.5f;
+float navigate_energy_min = -1e30f, navigate_energy_max = 1e30f;   // apply candidate correction only if energy in [min,max]; else abstain/raw A0 token
 int soft_steps = 0, soft_topk = 8;
 bool soft_steps_set = false;   // ORBIS-JEPA R47: --soft-steps 0 is a true zero-step control (do not default to 4)
 float soft_temp = 1.0f;
@@ -193,6 +194,8 @@ bool parse_args(int argc, char** argv, Opts& o) {
         if (a == "--navigate-lambda") { o.navigate_lambda = static_cast<float>(std::atof(next())); continue; }
         if (a == "--navigate-goal") { o.navigate_goal = next(); continue; }
         if (a == "--navigate-out") { o.navigate_out = next(); continue; }
+        if (a == "--navigate-energy-min") { o.navigate_energy_min = static_cast<float>(std::atof(next())); continue; }
+        if (a == "--navigate-energy-max") { o.navigate_energy_max = static_cast<float>(std::atof(next())); continue; }
         if (a == "--model" || a == "--native") o.model = next();
         else if (a == "--ple-gguf") o.ple = next();
         else if (a == "--serve") o.serve = true;
@@ -1140,6 +1143,7 @@ int main(int argc, char** argv) {
             if (!eng.last_prehead(zpre, err)) { std::fprintf(stderr, "navigate prehead pre: %s\n", err.c_str()); return 1; }
             std::vector<int> tokens; tokens.push_back(cur);
             std::vector<double> energies, cosines, normratios;
+            std::vector<int> applied;
             int prev = cur;
             for (int step = 1; step < NG; ++step) {
                 if (tokens.back() == 248046 || tokens.back() == 248044) break;
@@ -1158,10 +1162,10 @@ int main(int argc, char** argv) {
                 } else if (o.navigate_goal == "zero") {
                     std::fill(goal.begin(), goal.end(), 0.0f);
                 } else { std::fprintf(stderr, "unknown --navigate-goal %s\n", o.navigate_goal.c_str()); return 2; }
-                if (lambda != 0.0f) eng.set_prehead_goal(goal.data(), lambda);
-                int nxt = -1;
-                if (!eng.forward(&prev, 1, 1, nullptr, err, &nxt)) { std::fprintf(stderr, "navigate forward: %s\n", err.c_str()); return 1; }
-                eng.clear_prehead_goal();
+                // Commit the target forward on prev first with NO state mutation from any candidate: raw A0 head token
+                // and raw pre-head state. Candidate correction is then evaluated on this state; abstain keeps nxt_raw.
+                int nxt_raw = -1;
+                if (!eng.forward(&prev, 1, 1, nullptr, err, &nxt_raw)) { std::fprintf(stderr, "navigate forward: %s\n", err.c_str()); return 1; }
                 std::vector<float> zactual;
                 if (!eng.last_prehead(zactual, err)) { std::fprintf(stderr, "navigate actual prehead: %s\n", err.c_str()); return 1; }
                 double dif = 0.0, ng = 0.0, na = 0.0, dot = 0.0;
@@ -1171,9 +1175,22 @@ int main(int argc, char** argv) {
                     na += static_cast<double>(zactual[i]) * zactual[i];
                     dot += static_cast<double>(zactual[i]) * goal[i];
                 }
-                energies.push_back(std::sqrt(dif) / std::max(1e-12, std::sqrt(ng)));
+                const double energy = std::sqrt(dif) / std::max(1e-12, std::sqrt(ng));
+                energies.push_back(energy);
                 cosines.push_back(dot / std::max(1e-12, std::sqrt(na * ng)));
                 normratios.push_back(std::sqrt(na) / std::max(1e-12, std::sqrt(ng)));
+                int nxt = nxt_raw;
+                const bool apply = (lambda != 0.0f) && (energy >= o.navigate_energy_min) && (energy <= o.navigate_energy_max);
+                if (apply) {
+                    std::vector<float> zcorr(goal.size());
+                    for (size_t i = 0; i < goal.size(); ++i) zcorr[i] = zactual[i] + lambda * (goal[i] - zactual[i]);
+                    int tokat = -1;
+                    if (!eng.prehead_argmax(zcorr.data(), &tokat, err)) { std::fprintf(stderr, "navigate prehead argmax: %s\n", err.c_str()); return 1; }
+                    nxt = tokat;
+                    applied.push_back(1);
+                } else {
+                    applied.push_back(0);
+                }
                 zpre = zactual;
                 tokens.push_back(nxt);
                 prev = nxt;
@@ -1187,6 +1204,7 @@ int main(int argc, char** argv) {
             os << "],\"energies\":["; for (size_t i = 0; i < energies.size(); ++i) os << (i ? "," : "") << energies[i];
             os << "],\"cosines\":["; for (size_t i = 0; i < cosines.size(); ++i) os << (i ? "," : "") << cosines[i];
             os << "],\"norm_ratios\":["; for (size_t i = 0; i < normratios.size(); ++i) os << (i ? "," : "") << normratios[i];
+            os << "],\"applied\":["; for (size_t i = 0; i < applied.size(); ++i) os << (i ? "," : "") << applied[i];
             os << "]}\n";
             os.flush();
         }

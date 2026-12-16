@@ -1053,6 +1053,18 @@ bool Q4Engine::last_prehead(std::vector<float>& out, std::string& err) {
     out.resize(static_cast<size_t>(m_->cfg.D));
     return cu_ok(cudaMemcpy(out.data(), p_->d_prehead_raw, out.size() * sizeof(float), cudaMemcpyDeviceToHost), "prehead raw D2H", err);
 }
+bool Q4Engine::prehead_argmax(const float* z_host, int* out_tok, std::string& err) {
+    if (!p_ || !m_ || !p_->d_prehead_goal || !out_tok || !z_host) { err = "prehead_argmax: bad args"; return false; }
+    Impl& I = *p_;
+    const int D = m_->cfg.D, V = m_->cfg.V;
+    if (!cu_ok(cudaMemcpyAsync(I.d_prehead_goal, z_host, static_cast<size_t>(D) * sizeof(float), cudaMemcpyHostToDevice, I.s), "prehead argmax H2D", err)) return false;
+    L::fwht128(I.d_prehead_goal, I.xlast, 1, D, I.s);
+    gemv_dense(m_->head, I.xlast, 1, I.lg, V, I.s);
+    if (!cu_ok(cudaStreamSynchronize(I.s), "prehead argmax sync", err)) return false;
+    gpu::argmax_rows_q4(I.lg, 1, V, I.d_argmax, 0, I.s);
+    if (!cu_ok(cudaStreamSynchronize(I.s), "prehead argmax argmax sync", err)) return false;
+    return cu_ok(cudaMemcpy(out_tok, I.d_argmax, sizeof(int), cudaMemcpyDeviceToHost), "prehead argmax D2H", err);
+}
 bool Q4Engine::set_engram_adapter_coeff(const std::vector<float>& coeff, std::string& err) {
     if (!p_ || !p_->engram) { err = "engram extension not loaded"; return false; }
     return p_->engram->set_adapter_coeff(coeff, err);
