@@ -298,6 +298,9 @@ struct Q4Engine::Impl {
     std::unique_ptr<Mixers> mix;
     std::unique_ptr<LoopAdapter> loop;   // opt.loop_passes >= 2
     bool loop_bypass = false;            // set_loop_bypass: the stock single pass
+    bool latent_active = true;           // ORBIS-JEPA R53: runtime toggle for the latent-core extra pass (branch probe)
+    bool probe_open = false;             // ORBIS-JEPA R53: a multi-branch probe step is open
+    int probe_pos0 = 0;                  // position of the committed state the probe starts from
     float *loop_anchor = nullptr, *loop_mprev = nullptr;   // [max_tokens, hc*D]: the core's input state, the previous pass's exit state
     float *d_prehead_goal = nullptr, *d_prehead_raw = nullptr;   // ORBIS-NAVIGATE: [D] causal pre-head goal and raw last-row pre-head state
     bool prehead_goal_on = false;
@@ -1064,6 +1067,62 @@ bool Q4Engine::prehead_argmax(const float* z_host, int* out_tok, std::string& er
     gpu::argmax_rows_q4(I.lg, 1, V, I.d_argmax, 0, I.s);
     if (!cu_ok(cudaStreamSynchronize(I.s), "prehead argmax argmax sync", err)) return false;
     return cu_ok(cudaMemcpy(out_tok, I.d_argmax, sizeof(int), cudaMemcpyDeviceToHost), "prehead argmax D2H", err);
+}
+
+void Q4Engine::set_latent_active(bool on) { if (p_) p_->latent_active = on; }
+void Q4Engine::set_latent_alpha(float a) { if (a >= 0.0f && a <= 1.0f) opt.latent_alpha = a; }
+void Q4Engine::set_latent_range(int start, int end) { if (start >= 0 && end <= 40 && start < end) { opt.loop_core_start = start; opt.loop_core_end = end; } }
+
+bool Q4Engine::probe_begin(std::string& err) {
+    if (!p_ || !m_ || !p_->mix) { err = "probe_begin: engine not initialized"; return false; }
+    Impl& I = *p_;
+    if (I.probe_open) { err = "probe_begin: a probe step is already open"; return false; }
+    const Q4Cfg& c = m_->cfg;
+    I.ple_ctx_save[0] = I.ple_ctx[0];
+    I.ple_ctx_save[1] = I.ple_ctx[1];
+    const size_t hist_bytes = I.ple_hist ? sizeof(float) * static_cast<size_t>(c.hcD()) * (c.ple_conv_k - 1) * c.ngram : 0;
+    if (hist_bytes) {
+        if (!cu_ok(cudaMemcpyAsync(I.ple_snap, I.ple_hist, hist_bytes, cudaMemcpyDeviceToDevice, I.s), "probe ple snapshot", err)) return false;
+        if (!cu_ok(cudaStreamSynchronize(I.s), "probe ple snapshot sync", err)) return false;
+    }
+    I.probe_pos0 = pos_;
+    I.probe_open = true;
+    return true;
+}
+
+bool Q4Engine::probe_run(const int* ids, int N, int* argmax_out, std::string& err) {
+    if (!p_ || !m_ || !p_->mix) { err = "probe_run: engine not initialized"; return false; }
+    Impl& I = *p_;
+    if (!I.probe_open) { err = "probe_run: no open probe step"; return false; }
+    if (N < 1 || N > 16) { err = "probe_run: N must be 1..16"; return false; }
+    const Q4Cfg& c = m_->cfg;
+    const size_t hist_bytes = I.ple_hist ? sizeof(float) * static_cast<size_t>(c.hcD()) * (c.ple_conv_k - 1) * c.ngram : 0;
+    if (hist_bytes) {
+        if (!cu_ok(cudaMemcpyAsync(I.ple_hist, I.ple_snap, hist_bytes, cudaMemcpyDeviceToDevice, I.s), "probe ple restore", err)) return false;
+        if (!cu_ok(cudaStreamSynchronize(I.s), "probe ple restore sync", err)) return false;
+    }
+    I.ple_ctx[0] = I.ple_ctx_save[0];
+    I.ple_ctx[1] = I.ple_ctx_save[1];
+    pos_ = I.probe_pos0;
+    I.spec_pos0 = I.probe_pos0;
+    I.spec_n = N;
+    I.spec_ids.assign(ids, ids + N);
+    I.mix->abandon_window();
+    I.mix->checkpoint();
+    if (!forward(ids, N, 1, nullptr, err, argmax_out)) return false;
+    return true;
+}
+
+bool Q4Engine::probe_commit(int n_keep, std::string& err) {
+    if (!p_) { err = "probe_commit: engine not initialized"; return false; }
+    Impl& I = *p_;
+    if (!I.probe_open) { err = "probe_commit: no open probe step"; return false; }
+    if (n_keep < 1 || n_keep > I.spec_n) { err = "probe_commit: n_keep out of range"; return false; }
+    I.spec_open = true;
+    if (!spec_commit(n_keep, err)) { I.spec_open = false; return false; }
+    I.mix->window_committed(I.probe_pos0, n_keep);
+    I.probe_open = false;
+    return true;
 }
 bool Q4Engine::set_engram_adapter_coeff(const std::vector<float>& coeff, std::string& err) {
     if (!p_ || !p_->engram) { err = "engram extension not loaded"; return false; }
@@ -2812,7 +2871,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     capture(-1, "embed", I.x, D);
     sec("embed");
     const bool loop_run = I.loop != nullptr && !I.loop_bypass;
-    const bool latent_run = opt.latent_core && opt.loop_passes >= 2 && !I.loop_bypass;
+    const bool latent_run = opt.latent_core && opt.loop_passes >= 2 && !I.loop_bypass && I.latent_active;
     const bool use_hc_bf16 = (I.h_bf16 != nullptr && I.hc_rstd != nullptr) && N >= 64 && !opt.capture && !loop_run && !latent_run &&
                              !I.win_mode && !I.batch && !I.seg && D == 2048 && c.hc == 4 && c.hc_rank == 256 &&
                              !(I.engram && I.engram->adapter_loaded());   // R21: keep f32 residual stream addressable for arbitrary-layer adapter injection

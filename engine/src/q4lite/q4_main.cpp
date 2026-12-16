@@ -75,6 +75,8 @@ std::string navigate_gamma_file, navigate_goal = "sum", navigate_out;   // ORBIS
 int navigate_gen = 32;
 float navigate_lambda = 0.5f;
 float navigate_energy_min = -1e30f, navigate_energy_max = 1e30f;   // apply candidate correction only if energy in [min,max]; else abstain/raw A0 token
+std::string navigate_path_file, navigate_path_out, navigate_path_mode = "min_energy";   // ORBIS-JEPA R53: multi-branch latent-core probe with snapshot/rollback
+float navigate_path_alpha_low = 0.25f, navigate_path_alpha_high = 1.0f;
 int soft_steps = 0, soft_topk = 8;
 bool soft_steps_set = false;   // ORBIS-JEPA R47: --soft-steps 0 is a true zero-step control (do not default to 4)
 float soft_temp = 1.0f;
@@ -196,6 +198,11 @@ bool parse_args(int argc, char** argv, Opts& o) {
         if (a == "--navigate-out") { o.navigate_out = next(); continue; }
         if (a == "--navigate-energy-min") { o.navigate_energy_min = static_cast<float>(std::atof(next())); continue; }
         if (a == "--navigate-energy-max") { o.navigate_energy_max = static_cast<float>(std::atof(next())); continue; }
+        if (a == "--navigate-path-file") { o.navigate_path_file = next(); continue; }
+        if (a == "--navigate-path-out") { o.navigate_path_out = next(); continue; }
+        if (a == "--navigate-path-mode") { o.navigate_path_mode = next(); continue; }
+        if (a == "--navigate-path-alpha-low") { o.navigate_path_alpha_low = static_cast<float>(std::atof(next())); continue; }
+        if (a == "--navigate-path-alpha-high") { o.navigate_path_alpha_high = static_cast<float>(std::atof(next())); continue; }
         if (a == "--model" || a == "--native") o.model = next();
         else if (a == "--ple-gguf") o.ple = next();
         else if (a == "--serve") o.serve = true;
@@ -711,7 +718,7 @@ int main(int argc, char** argv) {
         if (o.loop_passes >= 2 || !o.loop_file.empty()) { std::fprintf(stderr, "--latent-core-steps cannot be combined with --loop/--loop-file\n"); return 2; }
         std::string tier = man.tier;
         for (char& ch : tier) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-        if (!o.mtp.empty()) { std::fprintf(stderr, "q4lite: --latent-core-steps: the MTP drafter is off while latent core carry runs\n"); o.mtp.clear(); }
+        if (!o.mtp.empty() && o.navigate_path_file.empty()) { std::fprintf(stderr, "q4lite: --latent-core-steps: the MTP drafter is off while latent core carry runs\n"); o.mtp.clear(); }
         eo.loop_passes = o.latent_core_steps;
         eo.latent_core = true;
         eo.latent_alpha = o.latent_core_alpha;
@@ -1105,6 +1112,108 @@ int main(int argc, char** argv) {
         std::string ln;
         while (std::getline(pf, ln)) { std::vector<int> v = parse_ids(ln); if (!v.empty()) pl.push_back(std::move(v)); }
         return par_selftest(eng, pl, o.gen, o.max_tokens);
+    }
+    if (!o.navigate_path_file.empty()) {
+        // ORBIS-JEPA R53: multi-branch causal probe at the residual/attention/MLP re-entry path with REAL
+        // state snapshot/rollback (verify-mode checkpoint). Per decode token two internal paths (same layer
+        // range, different re-entry alpha) are probed provisionally from the same committed state; the
+        // causal ORBIS-PREDICT goal z_hat = 0.5*(z_mtp + z_pre) yields an energy for each branch; the lower
+        // energy branch is committed via rollback/commit, the other is discarded (no state averaging).
+        if (!use_mtp) { std::fprintf(stderr, "--navigate-path-file needs --mtp MTP.strata\n"); return 2; }
+        if (!eo.latent_core) { std::fprintf(stderr, "--navigate-path-file needs --latent-core-steps >= 2\n"); return 2; }
+        const int NG = std::max(1, o.navigate_gen);
+        const float alo = o.navigate_path_alpha_low, ahi = o.navigate_path_alpha_high;
+        const std::string& md = o.navigate_path_mode;
+        const bool wrongctx = (md == "wrongctx_min_energy" || md == "wrongctx");
+        std::vector<std::vector<int>> plist;
+        std::ifstream pf(o.navigate_path_file);
+        if (!pf) { std::fprintf(stderr, "cannot read %s\n", o.navigate_path_file.c_str()); return 1; }
+        std::string line;
+        while (std::getline(pf, line)) { std::vector<int> v = parse_ids(line); if (!v.empty()) plist.push_back(std::move(v)); }
+        std::ofstream rout;
+        if (!o.navigate_path_out.empty()) { rout.open(o.navigate_path_out, std::ios::trunc); if (!rout) { std::fprintf(stderr, "cannot write %s\n", o.navigate_path_out.c_str()); return 1; } }
+        std::vector<float> prev_prompt_zpre;
+        for (size_t pi = 0; pi < plist.size(); ++pi) {
+            const std::vector<int>& prompt = plist[pi];
+            const int P = static_cast<int>(prompt.size());
+            if (P < 1) continue;
+            eng.reset(); mtp.reset(); eng.clear_prehead_goal();
+            eng.set_latent_active(true); eng.set_latent_alpha(o.latent_core_alpha);
+            int cur = -1; int done = 0;
+            while (done < P) {
+                const int n = std::min(eo.max_tokens, P - done);
+                const bool last = (done + n == P);
+                if (!eng.forward(prompt.data() + done, n, last ? 1 : 0, nullptr, err, last ? &cur : nullptr)) { std::fprintf(stderr, "path prefill: %s\n", err.c_str()); return 1; }
+                std::vector<int> nt(n);
+                for (int i = 0; i + 1 < n; ++i) nt[i] = prompt[done + i + 1];
+                nt[n - 1] = last ? cur : prompt[done + n];
+                if (!mtp.step(eng.streams_dev(), nt.data(), n, done, nullptr, err)) { std::fprintf(stderr, "path mtp prefill: %s\n", err.c_str()); return 1; }
+                done += n;
+            }
+            std::vector<float> zpre;
+            if (!eng.last_prehead(zpre, err)) { std::fprintf(stderr, "path prehead pre: %s\n", err.c_str()); return 1; }
+            std::vector<int> tokens; tokens.push_back(cur);
+            std::vector<double> e_lo, e_hi, c_lo, c_hi; std::vector<int> chosen, tok_lo, tok_hi;
+            int prev = cur;
+            auto metrics = [](const std::vector<float>& z, const std::vector<float>& g, double& e, double& cs) {
+                double dif = 0.0, ng = 0.0, na = 0.0, dot = 0.0;
+                for (size_t i = 0; i < g.size(); ++i) {
+                    const double d = static_cast<double>(z[i]) - static_cast<double>(g[i]);
+                    dif += d * d; ng += static_cast<double>(g[i]) * g[i];
+                    na += static_cast<double>(z[i]) * z[i];
+                    dot += static_cast<double>(z[i]) * g[i];
+                }
+                e = std::sqrt(dif) / std::max(1e-12, std::sqrt(ng));
+                cs = dot / std::max(1e-12, std::sqrt(na * ng));
+            };
+            for (int step = 1; step < NG; ++step) {
+                if (tokens.back() == 248046 || tokens.back() == 248044) break;
+                std::vector<float> zmtp;
+                if (!mtp.prehead_to_host(mtp.last_n() - 1, zmtp, err)) { std::fprintf(stderr, "path mtp prehead: %s\n", err.c_str()); return 1; }
+                const std::vector<float>& cw = wrongctx ? (prev_prompt_zpre.empty() ? zpre : prev_prompt_zpre) : zpre;
+                std::vector<float> goal(zmtp.size());
+                for (size_t i = 0; i < goal.size(); ++i) goal[i] = 0.5f * (zmtp[i] + cw[i]);
+                int tlo = -1, thi = -1, tc = -1;
+                std::vector<float> zlo, zhi, zc;
+                if (!eng.probe_begin(err)) { std::fprintf(stderr, "path probe begin: %s\n", err.c_str()); return 1; }
+                eng.set_latent_alpha(alo);
+                if (!eng.probe_run(&prev, 1, &tlo, err)) { std::fprintf(stderr, "path probe lo: %s\n", err.c_str()); return 1; }
+                if (!eng.last_prehead(zlo, err)) { std::fprintf(stderr, "path prehead lo: %s\n", err.c_str()); return 1; }
+                eng.set_latent_alpha(ahi);
+                if (!eng.probe_run(&prev, 1, &thi, err)) { std::fprintf(stderr, "path probe hi: %s\n", err.c_str()); return 1; }
+                if (!eng.last_prehead(zhi, err)) { std::fprintf(stderr, "path prehead hi: %s\n", err.c_str()); return 1; }
+                double elo = 0.0, ehi = 0.0, clo = 0.0, chi = 0.0;
+                metrics(zlo, goal, elo, clo); metrics(zhi, goal, ehi, chi);
+                int ch = 0;
+                if (md == "always_high") ch = 1;
+                else if (md == "always_low") ch = 0;
+                else if (md == "max_energy") ch = (ehi > elo) ? 1 : 0;
+                else ch = (ehi < elo) ? 1 : 0;   // min_energy / wrongctx_min_energy
+                eng.set_latent_alpha(ch == 1 ? ahi : alo);
+                if (!eng.probe_run(&prev, 1, &tc, err)) { std::fprintf(stderr, "path probe chosen: %s\n", err.c_str()); return 1; }
+                if (!eng.last_prehead(zc, err)) { std::fprintf(stderr, "path prehead chosen: %s\n", err.c_str()); return 1; }
+                if (!eng.probe_commit(1, err)) { std::fprintf(stderr, "path probe commit: %s\n", err.c_str()); return 1; }
+                e_lo.push_back(elo); e_hi.push_back(ehi); c_lo.push_back(clo); c_hi.push_back(chi);
+                chosen.push_back(ch); tok_lo.push_back(tlo); tok_hi.push_back(thi);
+                zpre = zc; tokens.push_back(tc); prev = tc;
+                if (tc == 248046 || tc == 248044) break;
+                if (!mtp.step(eng.streams_dev(), &tc, 1, P + step - 1, nullptr, err)) { std::fprintf(stderr, "path mtp step: %s\n", err.c_str()); return 1; }
+            }
+            prev_prompt_zpre = zpre;
+            std::ostream& os = rout ? static_cast<std::ostream&>(rout) : std::cout;
+            os << "{\"prompt_index\":" << pi << ",\"prompt_tokens\":" << P << ",\"mode\":\"" << md << "\",\"alpha_low\":" << alo << ",\"alpha_high\":" << ahi;
+            os << ",\"tokens\":["; for (size_t i = 0; i < tokens.size(); ++i) os << (i ? "," : "") << tokens[i];
+            os << "],\"chosen\":["; for (size_t i = 0; i < chosen.size(); ++i) os << (i ? "," : "") << chosen[i];
+            os << "],\"tok_low\":["; for (size_t i = 0; i < tok_lo.size(); ++i) os << (i ? "," : "") << tok_lo[i];
+            os << "],\"tok_high\":["; for (size_t i = 0; i < tok_hi.size(); ++i) os << (i ? "," : "") << tok_hi[i];
+            os << "],\"energies_low\":["; for (size_t i = 0; i < e_lo.size(); ++i) os << (i ? "," : "") << e_lo[i];
+            os << "],\"energies_high\":["; for (size_t i = 0; i < e_hi.size(); ++i) os << (i ? "," : "") << e_hi[i];
+            os << "],\"cosines_low\":["; for (size_t i = 0; i < c_lo.size(); ++i) os << (i ? "," : "") << c_lo[i];
+            os << "],\"cosines_high\":["; for (size_t i = 0; i < c_hi.size(); ++i) os << (i ? "," : "") << c_hi[i];
+            os << "]}\n";
+            os.flush();
+        }
+        return 0;
     }
     if (!o.navigate_gamma_file.empty()) {
         // ORBIS-JEPA R51 supplement: causal ORBIS-PREDICT -> ORBIS-ENERGY -> ORBIS-NAVIGATE intervention.

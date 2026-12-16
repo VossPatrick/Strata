@@ -1016,6 +1016,14 @@ public:
 
     void checkpoint() override { verify_mode_ = true; }
 
+    void abandon_window() override {
+        for (int il = 0; il < nl_ * T_; ++il) {
+            gdn_[il].pending = false; gdn_[il].vb.n = 0;
+            attn_[il].pending = false; attn_[il].vb.n = 0;
+            pending_n_[il] = 0;
+        }
+    }
+
     bool rollback(int pos0, int n_keep, std::string& err) override {
         cudaDeviceSynchronize();   // the engine's stream is not ours: order the commit after its work (rollback has no stream argument)
         for (int il = 0; il < nl_ * T_; ++il) {   // slot 0 only (MTP)

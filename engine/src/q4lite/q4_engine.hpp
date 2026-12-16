@@ -101,6 +101,16 @@ public:
     bool last_prehead(std::vector<float>& out, std::string& err);
     // ORBIS-NAVIGATE abstain path: compute greedy token from a candidate pre-head vector z (D floats, true domain before FWHT) with the frozen output head.
     bool prehead_argmax(const float* z_host, int* out_tok, std::string& err);
+    // ORBIS-JEPA R53: multi-branch causal probe with real state snapshot/rollback (verify-mode checkpoint).
+    // probe_begin saves the PLE history/context and the current position; probe_run executes one provisional
+    // forward from the SAME committed state (GDN/attention/KV states are not written, only verify buffers);
+    // probe_commit(n_keep) commits the LAST probe_run's state (up to n_keep tokens) via rollback/commit.
+    void set_latent_active(bool on);
+    void set_latent_alpha(float a);
+    void set_latent_range(int start, int end);
+    bool probe_begin(std::string& err);
+    bool probe_run(const int* ids, int N, int* argmax_out, std::string& err);
+    bool probe_commit(int n_keep, std::string& err);
     // the owner's Loop (opt.loop_passes >= 2): true = the next forward() calls run the stock single pass (--serve: a request with loop_passes=1).  Change it only on an empty context (reset()).
     void set_loop_bypass(bool b);
     bool set_engram_adapter_coeff(const std::vector<float>& coeff, std::string& err);
