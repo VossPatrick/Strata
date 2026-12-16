@@ -1132,7 +1132,9 @@ void causal_exp_clear() { g_causal_exp = CausalExpState(); }
 bool causal_exp_loaded() { return g_causal_exp.loaded; }
 float causal_exp_threshold() { return g_causal_exp.threshold; }
 
-bool causal_exp_load(const std::string& path, std::string& err) {
+bool causal_exp_load(const std::string& path, unsigned long long expected_model_hash,
+                     unsigned long long expected_ple_hash, unsigned long long expected_tokenizer_hash,
+                     std::string& err) {
     causal_exp_clear();
     auto fail = [&](const std::string& msg) { causal_exp_clear(); err = "causal utility-ledger: " + msg + " in " + path; return false; };
     FILE* f = std::fopen(path.c_str(), "rb");
@@ -1159,7 +1161,10 @@ bool causal_exp_load(const std::string& path, std::string& err) {
     if (!ok) return fail("truncated header");
     if (version != 1 || header_bytes != 92 || flags != 0 || res0 != 0 || res2 != 0) return fail("bad version/header/reserved");
     if (scope != 0xCA05A1ULL) return fail("scope mismatch");
-    if (mh == 0 || ph == 0 || th == 0) return fail("zero identity hash");
+    if (expected_model_hash == 0 || expected_ple_hash == 0 || expected_tokenizer_hash == 0)
+        return fail("expected identity hashes required (model/PLE/tokenizer)");
+    if (mh != expected_model_hash || ph != expected_ple_hash || th != expected_tokenizer_hash)
+        return fail("model/PLE/tokenizer identity hash mismatch");
     if (n_records < 1 || n_records > 1000000u) return fail("n_records out of range");
     if (!std::isfinite(threshold) || !std::isfinite(risk_cap) || risk_cap < 0.0f || risk_cap > 1.0f ||
         !std::isfinite(sel_gain) || !std::isfinite(sel_harm)) return fail("bad calibration header values");

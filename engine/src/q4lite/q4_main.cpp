@@ -74,6 +74,7 @@ struct Opts {
     std::string causal_projection;   // --causal-projection FILE: R29/R33 serve feature->adapter-coeff projection (rank features [mode], then features lines)
     std::string causal_proof;        // --causal-proof-ledger FILE: R33 ORBXPROOF1 admission gate for CAUSAL facts
     std::string causal_utility;      // --causal-utility-ledger FILE: R34 ORBXEXP1/CRN utility gate for CAUSAL facts
+    std::string causal_model_hash, causal_ple_hash, causal_tok_hash; // R35 identity binding for utility ledger
     std::string draft_kind, dflash2, draft_vocab, draft_tap, draft_fallback, lookup_sizes;
     float draft_conf = -1.0f;           // --draft-conf F (default 0.35 on sm_120 under STRATA_BW_Q4=1, else 0.0)
     int df2_tree_n = -1;                // --tree 0|1 or window width (-1 = auto 16 when bw::tree16_on else 8)
@@ -275,6 +276,9 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--causal-projection") o.causal_projection = next();
         else if (a == "--causal-proof-ledger") o.causal_proof = next();
         else if (a == "--causal-utility-ledger") o.causal_utility = next();
+        else if (a == "--causal-model-hash") o.causal_model_hash = next();
+        else if (a == "--causal-ple-hash") o.causal_ple_hash = next();
+        else if (a == "--causal-tokenizer-hash") o.causal_tok_hash = next();
         else if (a == "--loop" || a == "--loop-passes") o.loop_passes = std::atoi(next());   // (--loop-passes / --loop-adapter: the names the other engines and the app use)
         else if (a == "--loop-file" || a == "--loop-adapter") o.loop_file = next();
         else if (a == "--loop-coda") o.loop_coda = next();
@@ -935,10 +939,20 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "q4lite serve: causal proof ledger loaded (%s)\n", o.causal_proof.c_str());
         }
         if (!o.causal_utility.empty()) {
+            auto parse_hex = [](const std::string& s, unsigned long long& out) -> bool {
+                if (s.empty() || s.size() > 16) return false;
+                char* e = nullptr; out = std::strtoull(s.c_str(), &e, 16);
+                return e && *e == '\0';
+            };
+            unsigned long long mh = 0, ph = 0, th = 0;
+            if (!parse_hex(o.causal_model_hash, mh) || !parse_hex(o.causal_ple_hash, ph) || !parse_hex(o.causal_tok_hash, th)) {
+                std::fprintf(stderr, "causal-utility-ledger: requires valid --causal-model-hash/--causal-ple-hash/--causal-tokenizer-hash hex\n"); return 1;
+            }
             std::string uerr;
-            if (!strata::q4lite::causal_exp_load(o.causal_utility, uerr)) { std::fprintf(stderr, "%s\n", uerr.c_str()); return 1; }
+            if (!strata::q4lite::causal_exp_load(o.causal_utility, mh, ph, th, uerr)) { std::fprintf(stderr, "%s\n", uerr.c_str()); return 1; }
             sc.causal_utility_required = true;
-            std::fprintf(stderr, "q4lite serve: causal utility ledger loaded threshold=%.6g (%s)\n", static_cast<double>(strata::q4lite::causal_exp_threshold()), o.causal_utility.c_str());
+            std::fprintf(stderr, "q4lite serve: causal utility ledger loaded threshold=%.6g (bound model=%016llx ple=%016llx tok=%016llx)\n",
+                         static_cast<double>(strata::q4lite::causal_exp_threshold()), mh, ph, th);
         }
         sc.loop_passes = eo.loop_passes;
         sc.chunk = o.max_tokens;

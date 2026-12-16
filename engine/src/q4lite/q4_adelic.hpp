@@ -32,7 +32,9 @@ bool causal_proof_admit(unsigned long long prompt_fnv, const std::string& var,
 // validation-only threshold under risk cap, rejects test-split/harmful/unverified
 // records, requires confidence >= threshold and harm == 0 for admission).
 void causal_exp_clear();
-bool causal_exp_load(const std::string& path, std::string& err);
+bool causal_exp_load(const std::string& path, unsigned long long expected_model_hash,
+                     unsigned long long expected_ple_hash, unsigned long long expected_tokenizer_hash,
+                     std::string& err);
 bool causal_exp_loaded();
 bool causal_exp_admit(unsigned long long prompt_fnv, const std::string& var,
                       unsigned long long value, std::string& err);
