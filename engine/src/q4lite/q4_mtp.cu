@@ -1161,6 +1161,19 @@ bool Q4Mtp::logits_to_host(int row, std::vector<float>& out, std::string& err) {
     return true;
 }
 
+bool Q4Mtp::prehead_to_host(int row, std::vector<float>& out, std::string& err) {
+    Impl& I = *p_;
+    const Q4Cfg& c = I.c;
+    const int D = c.D, HD = c.hcD();
+    if (!I.Rm || !I.tgt || row < 0 || row >= I.last_n) { err = "MTP prehead_to_host: row out of range"; return false; }
+    const float* Rrow = I.Rm + static_cast<size_t>(row) * static_cast<size_t>(HD);
+    I.hc_read(I.fhc, Rrow, 1, false, I.x);
+    if (!cu_ok(cudaStreamSynchronize(I.s), "MTP prehead sync", err)) return false;
+    out.resize(static_cast<size_t>(D));
+    if (!cu_ok(cudaMemcpy(out.data(), I.x, out.size() * sizeof(float), cudaMemcpyDeviceToHost), "MTP prehead D2H", err)) return false;
+    return true;
+}
+
 // One drafter pass over n rows, launch-only (no host sync, capturable) except the attention call of mode 0.
 //   ids_dev  : device token ids of the n rows (the token at position p + 1 of row p)
 //   d_R      : device streams [n][hc*D] of the rows (may be Rsel: it is consumed before Rm is written)

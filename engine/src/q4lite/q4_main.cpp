@@ -69,7 +69,7 @@ using namespace strata::q4lite;
 
 namespace {
 struct Opts {
-    std::string model, ple, ids_csv, ids_file, jobs, out, capture_dir, mtp, prompts, mtp_capture_dir, mtp_logits_dir, mtp_autorollout_dir, soft_feedback_dir, mtp_score_dir;
+    std::string model, ple, ids_csv, ids_file, jobs, out, capture_dir, mtp, prompts, mtp_capture_dir, mtp_logits_dir, mtp_autorollout_dir, soft_feedback_dir, mtp_score_dir, mtp_prehead_dir;
 int mtp_autorollout_steps = 0;
 int soft_steps = 0, soft_topk = 8;
 bool soft_steps_set = false;   // ORBIS-JEPA R47: --soft-steps 0 is a true zero-step control (do not default to 4)
@@ -228,6 +228,7 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--mtp-capture-dir") o.mtp_capture_dir = next();   // ORBIS-JEPA R41: dump MTP intermediate streams for jobs
         else if (a == "--mtp-logits-dir") o.mtp_logits_dir = next();   // ORBIS-JEPA R42-A: dump target + MTP full-vocab logits for jobs
         else if (a == "--mtp-score-dir") o.mtp_score_dir = next();     // ORBIS-JEPA R44: compact per-row MTP NLL/top-1 scores for selected rows (no full-vocab dump)
+        else if (a == "--mtp-prehead-dir") o.mtp_prehead_dir = next(); // ORBIS-JEPA R51: dump MTP pre-head state (D floats after final mixer, before fwht/head)
         else if (a == "--mtp-autorollout-dir") o.mtp_autorollout_dir = next();   // ORBIS-JEPA R42-B/D: autonomous MTP rollout without teacher-forced future tokens
         else if (a == "--mtp-autorollout-steps") o.mtp_autorollout_steps = std::atoi(next());
         else if (a == "--soft-feedback-dir") o.soft_feedback_dir = next();   // ORBIS-JEPA R42-C/R43: fixed untrained soft-token feedback z=E^T p
@@ -1494,6 +1495,10 @@ int main(int argc, char** argv) {
                 std::error_code ec;
                 std::filesystem::create_directories(o.mtp_score_dir, ec);
             }
+            if (use_mtp && !o.mtp_prehead_dir.empty()) {
+                std::error_code ec;
+                std::filesystem::create_directories(o.mtp_prehead_dir, ec);
+            }
             // Optional activation capture dump (--capture-dir DIR): selected layers/tags only.
             const std::string cap_layers_s = [] { const char* e = std::getenv("STRATA_CAPTURE_LAYERS"); return std::string(e ? e : "0"); }();
             const std::string cap_tags_s = [] { const char* e = std::getenv("STRATA_CAPTURE_TAGS"); return std::string(e ? e : "h_in,ple_post_orig,ple_post_inject,h_out,embed"); }();
@@ -1551,7 +1556,7 @@ int main(int argc, char** argv) {
                 if (b < P - 1) eng.hint_next(ids.data() + b, std::min(o.max_tokens, P - 1 - b));
                 if (!eng.forward(ids.data() + a, n, nl, nl ? &lg : nullptr, err)) { std::fprintf(stderr, "forward: %s\n", err.c_str()); return 1; }
                 dump_caps(a, n, nl);
-                if (use_mtp && (!o.mtp_capture_dir.empty() || !o.mtp_score_dir.empty())) {
+                if (use_mtp && (!o.mtp_capture_dir.empty() || !o.mtp_score_dir.empty() || !o.mtp_prehead_dir.empty())) {
                     // ORBIS-JEPA R41/R44: teacher-forced MTP step over this chunk: row p uses target streams after layer 39 at p and token ids[p+1].
                     const int n_m = std::min(n, P - 1 - a);
                     if (n_m > 0) {
@@ -1591,6 +1596,19 @@ int main(int argc, char** argv) {
                                        << ",\"width\":" << Vv << ",\"file\":\"" << tlf << "\"}\n";
                                 }
                             }
+                        }
+                        if (!o.mtp_prehead_dir.empty()) {
+                            // ORBIS-JEPA R51: MTP pre-head states (D floats) after the existing final mixer, before fwht/lm_head.
+                            const std::string pf = id + ".mtp.c" + std::to_string(mtp_call) + ".prehead.f32";
+                            std::ofstream pb(o.mtp_prehead_dir + "/" + pf, std::ios::binary);
+                            for (int i = 0; i < n_m; ++i) {
+                                std::vector<float> ph;
+                                if (!mtp.prehead_to_host(i, ph, err)) { std::fprintf(stderr, "mtp prehead: %s\n", err.c_str()); return 1; }
+                                pb.write(reinterpret_cast<const char*>(ph.data()), static_cast<std::streamsize>(ph.size() * sizeof(float)));
+                            }
+                            std::ofstream pm(o.mtp_prehead_dir + "/manifest.jsonl", std::ios::app);
+                            pm << "{\"job\":\"" << id << "\",\"kind\":\"prehead\",\"chunk_start\":" << a << ",\"rows\":" << n_m
+                               << ",\"width\":" << model.cfg.D << ",\"file\":\"" << pf << "\"}\n";
                         }
                         if (!o.mtp_score_dir.empty()) {
                             // ORBIS-JEPA R44: compact MTP NLL/top-1 for rows p in [mtp_score_start, mtp_score_start+mtp_score_count).
