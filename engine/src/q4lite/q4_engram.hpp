@@ -16,6 +16,7 @@
 // files are missing; see archive/orbis-ngram/engram-extension/REPORT.md.
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -62,6 +63,14 @@ public:
     bool compute_adapter_delta(int N, int HD, std::vector<float>& deltas, std::vector<uint8_t>& active) const;
     uint32_t adapter_site_layer() const { return adp_site_layer_; }
     uint32_t adapter_rank() const { return adp_rank_; }
+    // R29 causal hook: replace only the adapter coefficient vector (basis/gate fixed)
+    bool set_adapter_coeff(const std::vector<float>& coeff, std::string& err) {
+        if (!adapter_loaded_) { err = "engram adapter not loaded"; return false; }
+        if (coeff.size() != adp_rank_) { err = "engram adapter coeff rank mismatch"; return false; }
+        for (float c : coeff) if (!std::isfinite(c)) { err = "engram adapter coeff non-finite"; return false; }
+        adp_coeff_ = coeff;
+        return true;
+    }
     bool inject_loaded() const { return inject_loaded_; }
     bool inject2_loaded() const { return inject2_loaded_; }
     int inject_dim() const { return inj_dim_; }

@@ -859,5 +859,28 @@ std::string causal_solve_text(const std::string& text, std::string& err) {
     }
 }
 
+bool causal_known_value(const std::string& text, const std::string& var, unsigned long long& value, std::string& err) {
+    std::string js = causal_solve_text(text, err);
+    if (!err.empty()) return false;
+    std::string needle = "\"var\":\"" + var + "\"";
+    size_t pos = js.rfind(needle);
+    if (pos == std::string::npos) { err = "fact_var_not_found"; return false; }
+    size_t ob = js.rfind('{', pos);
+    size_t oe = js.find('}', pos);
+    if (ob == std::string::npos || oe == std::string::npos) { err = "fact_object_not_found"; return false; }
+    std::string obj = js.substr(ob, oe - ob + 1);
+    if (obj.find("\"known\":true") == std::string::npos) { err = "fact_not_known"; return false; }
+    size_t vp = obj.find("\"value\":\"");
+    if (vp == std::string::npos) { err = "fact_value_missing"; return false; }
+    size_t v0 = vp + 9, v1 = obj.find('"', v0);
+    if (v1 == std::string::npos) { err = "fact_value_malformed"; return false; }
+    std::string vs = obj.substr(v0, v1 - v0);
+    if (vs.empty()) { err = "fact_value_empty"; return false; }
+    for (char ch : vs) if (ch < '0' || ch > '9') { err = "fact_value_nonnumeric"; return false; }
+    try { value = std::stoull(vs); } catch (...) { err = "fact_value_overflow"; return false; }
+    err.clear();
+    return true;
+}
+
 }  // namespace q4lite
 }  // namespace strata

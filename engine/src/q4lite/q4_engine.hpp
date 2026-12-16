@@ -53,6 +53,7 @@ struct EngineOptions {
     std::string engram_bank;       // --engram-bank PATH (ORBXENG1..4 binary bank)
     std::string engram_inject;     // --engram-inject PATH (ORBXINJ1/2 native PLE residual injection)
     std::string engram_adapter;    // --engram-adapter PATH (ORBXADP1 ordinary low-rank adapter control)
+    std::string engram_causal_projection; // --causal-projection FILE (R29 feature->coeff matrix, text)
     std::string engram_proof_ledger; // --engram-proof-ledger PATH (ORBXPROOF1 native admission gate for ORBXINJ2)
     bool engram_inject_gpu = false;  // --engram-inject-gpu: device-resident basis/coeff low-rank kernel (ORBXINJ2)
     bool engram_inject_graph = false; // --engram-inject-graph: CUDA graph capture/replay per N for the GPU injection kernel
@@ -86,6 +87,8 @@ public:
     void set_embd_rows(const float* const* rows);
     // the owner's Loop (opt.loop_passes >= 2): true = the next forward() calls run the stock single pass (--serve: a request with loop_passes=1).  Change it only on an empty context (reset()).
     void set_loop_bypass(bool b);
+    bool set_engram_adapter_coeff(const std::vector<float>& coeff, std::string& err);
+    int engram_adapter_rank() const;
     bool loop_loaded() const;
     int pos() const { return pos_; }
     // ---- batch slots (--parallel N = opt.slots): every slot is an independent sequence with its own position, GDN / KV state, PLE context and decode graphs.  Everything above (forward, reset,

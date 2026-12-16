@@ -9,4 +9,6 @@ std::string adelic_solve_text(const std::string& text, std::string& err);
 // Input: visible typed prefix lines (unsigned affine subset, assert equalities).
 // Output: JSON array of per-step traces (prefix hash, constraints, A0 cert, facts, abstain).
 std::string causal_solve_text(const std::string& text, std::string& err);
+// Extract the last known value of a named variable from the causal trace (A0 verified).
+bool causal_known_value(const std::string& text, const std::string& var, unsigned long long& value, std::string& err);
 }}

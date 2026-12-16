@@ -1004,6 +1004,13 @@ void Q4Engine::destroy() {
 }
 
 void Q4Engine::set_loop_bypass(bool b) { p_->loop_bypass = b; }
+bool Q4Engine::set_engram_adapter_coeff(const std::vector<float>& coeff, std::string& err) {
+    if (!p_ || !p_->engram) { err = "engram extension not loaded"; return false; }
+    return p_->engram->set_adapter_coeff(coeff, err);
+}
+int Q4Engine::engram_adapter_rank() const {
+    return (p_ && p_->engram) ? static_cast<int>(p_->engram->adapter_rank()) : 0;
+}
 bool Q4Engine::loop_loaded() const { return p_->loop != nullptr; }
 
 void Q4Engine::set_graphs(bool on) { if (p_) p_->graphs = on && p_->graphs; }

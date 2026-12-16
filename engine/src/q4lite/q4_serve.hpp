@@ -40,9 +40,11 @@
 #include <memory>
 #include <mutex>
 #include <random>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
+#include "q4_adelic.hpp"
 
 namespace strata::q4lite {
 
@@ -66,6 +68,9 @@ struct ServeCfg {
     Q4Vision* vision = nullptr;                       // --vision: the picture reader (header checked, weights on the card at the first picture); null = pictures are off (ERR image)
     int64_t prefill_yield_tokens = 0;                 // STRATA_PREFILL_YIELD_TOKENS / --prefill-yield-tokens (q4_serve_batch.hpp): 0 = off (every pass reads `chunk` tokens)
     bool prefill_yield_exact = false;                 // STRATA_PREFILL_YIELD_TOKENS_EXACT: whole chunks only (prefill_yield.hpp)
+    // R29 causal A0 prefix hook: feature->adapter-coeff projection loaded from --causal-projection FILE
+    int causal_rank = 0, causal_features = 0;
+    std::vector<float> causal_W;                      // [features * rank]
 };
 
 namespace serve_detail {
@@ -87,6 +92,32 @@ inline void proto(const char* fmt, ...) {
 }
 
 inline double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
+// R29 causal hook helpers: FNV-1a over prompt token ids (int32 little-endian bytes) and hex text codec.
+inline uint64_t causal_ids_fnv(const std::vector<int>& ids) {
+    uint64_t h = 1469598103934665603ULL;
+    for (int x : ids) {
+        uint32_t u = static_cast<uint32_t>(x);
+        for (int b = 0; b < 4; ++b) { h ^= static_cast<unsigned char>((u >> (8 * b)) & 0xffU); h *= 1099511628211ULL; }
+    }
+    return h;
+}
+inline int causal_hexval(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+inline bool causal_hex_decode(const std::string& hex, std::string& out) {
+    if (hex.size() % 2 != 0) return false;
+    out.clear(); out.reserve(hex.size() / 2);
+    for (size_t i = 0; i < hex.size(); i += 2) {
+        int a = causal_hexval(hex[i]), b = causal_hexval(hex[i + 1]);
+        if (a < 0 || b < 0) return false;
+        out.push_back(static_cast<char>((a << 4) | b));
+    }
+    return true;
+}
 
 // stdin on its own thread: STOP is seen while a request runs
 class LineInput {
@@ -378,6 +409,16 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
     int fed = 0;               // positions of tok whose KV / state is resident (== E.pos() when valid)
     std::vector<float> lg;
     std::vector<int> cnt;
+    bool causal_armed = false;
+    std::string causal_var, causal_text;
+    uint64_t causal_hash = 0;
+    auto causal_abstain = [&](const char* why, uint64_t h, int match) {
+        const int rank = E.engram_adapter_rank();
+        std::string serr;
+        if (rank > 0) E.set_engram_adapter_coeff(std::vector<float>(size_t(rank), 0.0f), serr);
+        std::fprintf(stderr, "q4lite engram causal: hit=0 prefix_match=%d abstain=%s var=%s prefix_fnv=%016llx layer=39 site=last_prompt_token gate=0 active_rows=0\n",
+                     match, why, causal_var.c_str(), static_cast<unsigned long long>(h));
+    };
     if (spec && cfg.lookup.enabled()) {
         spec->set_lookup(cfg.lookup, static_cast<size_t>(max_ctx) + 4096);
         std::string werr;
@@ -388,6 +429,18 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
     while (in.next(line)) {
         if (line == "QUIT") break;
         if (line.empty()) continue;
+        if (line.rfind("CAUSAL ", 0) == 0) {
+            std::istringstream cs(line.substr(7));
+            std::string var, hx, hextext;
+            if (!(cs >> var >> hx >> hextext)) { proto("ERR causal usage: CAUSAL var hashhex hextext"); continue; }
+            uint64_t h = 0; bool hok = !hx.empty() && hx.size() <= 16;
+            for (char c : hx) { int v = causal_hexval(c); if (v < 0) { hok = false; break; } h = (h << 4) | static_cast<uint64_t>(v); }
+            std::string text;
+            if (!hok || !causal_hex_decode(hextext, text)) { proto("ERR causal bad hash/hex"); continue; }
+            causal_var = var; causal_hash = h; causal_text = text; causal_armed = true;
+            proto("CAUSAL_READY %s %016llx", var.c_str(), static_cast<unsigned long long>(h));
+            continue;
+        }
         GenReq q;
         std::string perr;
         if (!parse_gen(line, q, perr)) {
@@ -415,6 +468,31 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         bool bad_id = false;
         for (int t : q.ids) bad_id = bad_id || t < 0 || t >= V;
         if (bad_id) { proto("ERR token id out of range (vocab %d)", V); continue; }
+        // R29 causal A0 prefix hook: the plan is accepted only if the actual visible prompt
+        // token ids hash matches the causal prefix hash; facts are recomputed in-process.
+        if (causal_armed) {
+            const uint64_t hnow = causal_ids_fnv(q.ids);
+            if (hnow != causal_hash) {
+                causal_abstain("prefix_hash_mismatch", hnow, 0);
+            } else if (cfg.causal_W.empty() || cfg.causal_rank <= 0 || cfg.causal_features <= 0) {
+                causal_abstain("no_causal_projection_loaded", hnow, 1);
+            } else {
+                unsigned long long val = 0;
+                std::string cerr;
+                if (causal_known_value(causal_text, causal_var, val, cerr) && val < static_cast<unsigned long long>(cfg.causal_features)) {
+                    std::vector<float> coeff(size_t(cfg.causal_W.size()) / size_t(cfg.causal_features), 0.0f);
+                    for (int r = 0; r < (int)coeff.size(); ++r) coeff[size_t(r)] = cfg.causal_W[size_t(val) * size_t(coeff.size()) + size_t(r)];
+                    std::string serr;
+                    if (E.set_engram_adapter_coeff(coeff, serr)) {
+                        std::string cs;
+                        for (size_t r = 0; r < coeff.size(); ++r) { char b2[40]; std::snprintf(b2, sizeof b2, "%s%.6g", r ? "," : "", static_cast<double>(coeff[r])); cs += b2; }
+                        std::fprintf(stderr, "q4lite engram causal: hit=1 prefix_match=1 var=%s value=%llu layer=39 site=last_prompt_token gate=1 active_rows=1 proof=A0_NATIVE_CERT_VERIFIED prefix_fnv=%016llx coeff=[%s]\n",
+                                     causal_var.c_str(), val, static_cast<unsigned long long>(hnow), cs.c_str());
+                    } else causal_abstain(serr.c_str(), hnow, 1);
+                } else causal_abstain(cerr.empty() ? "unknown_value" : cerr.c_str(), hnow, 1);
+            }
+            causal_armed = false;
+        }
         std::mt19937_64 rng(q.seed ? q.seed : std::random_device{}());
         const int room = max_ctx - T0 - 1;
         const int limit = std::min(q.max_new, std::max(0, room));

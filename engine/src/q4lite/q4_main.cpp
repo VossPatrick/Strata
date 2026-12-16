@@ -71,6 +71,7 @@ struct Opts {
     std::string model, ple, ids_csv, ids_file, jobs, out, capture_dir, mtp, prompts;
     std::string adelic_solve;        // --adelic-solve FILE: A0 native certificate (no model/GPU)
     std::string causal_solve;        // --causal-solve FILE: native M2/A4 causal visible-prefix trace + A0 certificates
+    std::string causal_projection;   // --causal-projection FILE: R29 serve feature->adapter-coeff projection (rank features, then features lines)
     std::string draft_kind, dflash2, draft_vocab, draft_tap, draft_fallback, lookup_sizes;
     float draft_conf = -1.0f;           // --draft-conf F (default 0.35 on sm_120 under STRATA_BW_Q4=1, else 0.0)
     int df2_tree_n = -1;                // --tree 0|1 or window width (-1 = auto 16 when bw::tree16_on else 8)
@@ -269,6 +270,7 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--encode-image") o.encode_image = next();
         else if (a == "--adelic-solve") o.adelic_solve = next();
         else if (a == "--causal-solve") o.causal_solve = next();
+        else if (a == "--causal-projection") o.causal_projection = next();
         else if (a == "--loop" || a == "--loop-passes") o.loop_passes = std::atoi(next());   // (--loop-passes / --loop-adapter: the names the other engines and the app use)
         else if (a == "--loop-file" || a == "--loop-adapter") o.loop_file = next();
         else if (a == "--loop-coda") o.loop_coda = next();
@@ -905,6 +907,16 @@ int main(int argc, char** argv) {
     if (o.serve) {
         ServeCfg sc;
         sc.max_ctx = o.max_ctx;
+        if (!o.causal_projection.empty()) {
+            std::ifstream pf(o.causal_projection);
+            if (!pf) { std::fprintf(stderr, "causal-projection: cannot open %s\n", o.causal_projection.c_str()); return 1; }
+            int rank = 0, feats = 0;
+            if (!(pf >> rank >> feats) || rank <= 0 || feats <= 0 || rank > 64 || feats > 256) { std::fprintf(stderr, "causal-projection: bad header\n"); return 1; }
+            std::vector<float> W(static_cast<size_t>(rank) * static_cast<size_t>(feats));
+            for (size_t i = 0; i < W.size(); ++i) if (!(pf >> W[i])) { std::fprintf(stderr, "causal-projection: short matrix\n"); return 1; }
+            sc.causal_rank = rank; sc.causal_features = feats; sc.causal_W = std::move(W);
+            std::fprintf(stderr, "q4lite serve: causal projection loaded rank=%d features=%d (%s)\n", rank, feats, o.causal_projection.c_str());
+        }
         sc.loop_passes = eo.loop_passes;
         sc.chunk = o.max_tokens;
         sc.layers = model.cfg.n_layers;
