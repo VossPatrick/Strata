@@ -412,6 +412,9 @@ struct Q4Engine::Impl {
     int inj_gpu_rank = 0, inj_gpu_n_entries = 0;
     std::map<int, cudaGraphExec_t> eng_inj_graphs;   // per-N captured graph for the GPU injection kernel
     std::vector<uint32_t> ple_rows;
+    // ORBIS-JEPA R43: pending soft-token top-k ids/weights for the PLE gather of the next forward() call (one row).
+    std::vector<int> soft_ple_ids;
+    std::vector<float> soft_ple_w;
     // the PLE rows of the NEXT prefill chunk, gathered on the host while the GPU runs this one (hint_next): valid for exactly these ids and this context
     std::vector<int32_t> hint, pre_ids;
     std::vector<float> pre_host;
@@ -1118,6 +1121,8 @@ bool Q4Engine::soft_embed_from_logits(const float* logits, float temperature, in
     }
     if (top_ids) *top_ids = ids_i;
     if (top_weights) *top_weights = w_host;
+    I.soft_ple_ids = ids_i;
+    I.soft_ple_w = w_host;
     return true;
 }
 
@@ -1165,6 +1170,11 @@ bool Q4Engine::last_streams(std::vector<float>& out, int rows, std::string& err)
 bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* logits, std::string& err, int* argmax_out) {
     Impl& I = *p_;
     const Q4Cfg& c = m_->cfg;
+    // ORBIS-JEPA R43: consume pending soft-token PLE mixture once for this forward call.
+    std::vector<int> soft_ple_ids = I.soft_ple_ids;
+    std::vector<float> soft_ple_w = I.soft_ple_w;
+    I.soft_ple_ids.clear();
+    I.soft_ple_w.clear();
     if (N < 1 || N > opt.max_tokens) { err = "forward: N must be 1.." + std::to_string(opt.max_tokens); return false; }
     if (I.engram && (I.engram->inject_loaded() || I.engram->inject2_loaded() || I.engram->adapter_loaded()) &&
         (I.batch || I.seg || I.tree_req || I.win_req || I.spec_verify)) {
@@ -1925,6 +1935,30 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     };
     // PLE: host hash + SSD gather + upload (eager), then kernels
     auto e_ple_gather = [&](bool& ok) {
+        if (N == 1 && soft_ple_ids.size() > 1 && !I.seg && !I.batch && !I.tree_req && !I.win_req && I.ple) {
+            // ORBIS-JEPA R43 PLE consistency: weighted PLE n-gram rows over the same top-k soft tokens (current-token
+            // mixture; the PLE conv/context state still advances on the top-1 token id — documented approximation).
+            const size_t stride = static_cast<size_t>(c.ngram_heads) * (c.ngram - 1);
+            const size_t pe = static_cast<size_t>(c.ple_dim);
+            std::vector<uint32_t> rows_one(stride);
+            std::vector<float> acc(pe, 0.0f), one(pe, 0.0f);
+            double wsum = 0.0;
+            for (size_t wi = 0; wi < soft_ple_ids.size(); ++wi) {
+                const float w = soft_ple_w[wi];
+                if (!(w > 0.0f)) continue;
+                const int32_t one_id = soft_ple_ids[wi];
+                I.hash.rows(&one_id, 1, I.ple_ctx, rows_one.data());
+                if (!I.ple->gather_batch(rows_one.data(), 1, one.data(), err)) { err = "PLE soft gather: " + err; ok = false; return; }
+                for (size_t d = 0; d < pe; ++d) acc[d] += w * one[d];
+                wsum += w;
+            }
+            if (wsum > 0.0) for (size_t d = 0; d < pe; ++d) acc[d] = static_cast<float>(acc[d] / wsum);
+            if (I.ple_host.size() < pe) I.ple_host.resize(pe);
+            std::memcpy(I.ple_host.data(), acc.data(), pe * sizeof(float));
+            I.pre_valid = false;
+            if (!cu_ok(cudaMemcpyAsync(I.ple_emb, I.ple_host.data(), pe * sizeof(float), cudaMemcpyHostToDevice, s), "ple soft H2D", err)) { ok = false; return; }
+            return;
+        }
         if (I.pre_valid && static_cast<int>(I.pre_ids.size()) == N && std::equal(I.pre_ids.begin(), I.pre_ids.end(), ids) && I.pre_ctx[0] == I.ple_ctx[0] && I.pre_ctx[1] == I.ple_ctx[1]) {
             I.ple_host.swap(I.pre_host);   // gathered during the previous chunk
         } else {
