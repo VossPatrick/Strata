@@ -1165,6 +1165,7 @@ int main(int argc, char** argv) {
         if (K < 1 || K > 32) { std::fprintf(stderr, "--mtp-autorollout-steps must be 1..32\n"); return 2; }
         std::error_code ec;
         std::filesystem::create_directories(o.mtp_autorollout_dir, ec);
+        if (!o.mtp_prehead_dir.empty()) std::filesystem::create_directories(o.mtp_prehead_dir, ec);
         eng.reset();
         mtp.reset();
         int cur = -1;
@@ -1184,6 +1185,13 @@ int main(int argc, char** argv) {
             { std::ofstream f(o.mtp_autorollout_dir + b, std::ios::binary); f.write(reinterpret_cast<const char*>(row_rm.data()), static_cast<std::streamsize>(row_rm.size() * sizeof(float))); }
             std::snprintf(b, sizeof b, "/step%02d.logits.f32", stp);
             { std::ofstream f(o.mtp_autorollout_dir + b, std::ios::binary); f.write(reinterpret_cast<const char*>(row_lg.data()), static_cast<std::streamsize>(row_lg.size() * sizeof(float))); }
+            if (!o.mtp_prehead_dir.empty()) {
+                std::vector<float> ph;
+                if (!mtp.prehead_to_host(last_n - 1, ph, err)) { std::fprintf(stderr, "autorollout prehead: %s\n", err.c_str()); return false; }
+                std::snprintf(b, sizeof b, "/step%02d.prehead.f32", stp);
+                std::ofstream f(o.mtp_prehead_dir + b, std::ios::binary);
+                f.write(reinterpret_cast<const char*>(ph.data()), static_cast<std::streamsize>(ph.size() * sizeof(float)));
+            }
             std::ofstream man(o.mtp_autorollout_dir + "/manifest.jsonl", std::ios::app);
             man << "{\"step\":" << stp << ",\"position\":" << pos << ",\"input_token\":" << input_tok
                 << ",\"predicted_token\":" << pred_tok << ",\"rows\":" << last_n << ",\"rm_width\":" << HD
