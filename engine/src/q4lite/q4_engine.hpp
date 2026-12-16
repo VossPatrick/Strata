@@ -93,6 +93,12 @@ public:
     // Returns z in the true input-embedding domain (same domain accepted by set_embd_rows); no weights are trained.
     bool soft_embed_from_logits(const float* logits, float temperature, int top_k, std::vector<float>& z_out, std::string& err,
                                 std::vector<int>* top_ids = nullptr, std::vector<float>* top_weights = nullptr);
+    // ORBIS-JEPA R51 supplement (ORBIS-NAVIGATE): steer the last-row pre-head state (D floats after the frozen
+    // final hyper-connection mixer, before FWHT/lm_head) toward a causal goal: x <- x + lambda*(goal - x).
+    // The raw (unblended) pre-head state of the last row of the last forward is available via last_prehead().
+    void set_prehead_goal(const float* goal, float lambda);
+    void clear_prehead_goal();
+    bool last_prehead(std::vector<float>& out, std::string& err);
     // the owner's Loop (opt.loop_passes >= 2): true = the next forward() calls run the stock single pass (--serve: a request with loop_passes=1).  Change it only on an empty context (reset()).
     void set_loop_bypass(bool b);
     bool set_engram_adapter_coeff(const std::vector<float>& coeff, std::string& err);

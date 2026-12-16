@@ -71,6 +71,9 @@ namespace {
 struct Opts {
     std::string model, ple, ids_csv, ids_file, jobs, out, capture_dir, mtp, prompts, mtp_capture_dir, mtp_logits_dir, mtp_autorollout_dir, soft_feedback_dir, mtp_score_dir, mtp_prehead_dir;
 int mtp_autorollout_steps = 0;
+std::string navigate_gamma_file, navigate_goal = "sum", navigate_out;   // ORBIS-JEPA R51 supplement: causal G_gamma_sum -> pre-head NAVIGATE intervention
+int navigate_gen = 32;
+float navigate_lambda = 0.5f;
 int soft_steps = 0, soft_topk = 8;
 bool soft_steps_set = false;   // ORBIS-JEPA R47: --soft-steps 0 is a true zero-step control (do not default to 4)
 float soft_temp = 1.0f;
@@ -231,6 +234,11 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--mtp-prehead-dir") o.mtp_prehead_dir = next(); // ORBIS-JEPA R51: dump MTP pre-head state (D floats after final mixer, before fwht/head)
         else if (a == "--mtp-autorollout-dir") o.mtp_autorollout_dir = next();   // ORBIS-JEPA R42-B/D: autonomous MTP rollout without teacher-forced future tokens
         else if (a == "--mtp-autorollout-steps") o.mtp_autorollout_steps = std::atoi(next());
+        else if (a == "--navigate-gamma-file") o.navigate_gamma_file = next();
+        else if (a == "--navigate-gen") o.navigate_gen = std::atoi(next());
+        else if (a == "--navigate-lambda") o.navigate_lambda = static_cast<float>(std::atof(next()));
+        else if (a == "--navigate-goal") o.navigate_goal = next();
+        else if (a == "--navigate-out") o.navigate_out = next();
         else if (a == "--soft-feedback-dir") o.soft_feedback_dir = next();   // ORBIS-JEPA R42-C/R43: fixed untrained soft-token feedback z=E^T p
         else if (a == "--soft-steps") { o.soft_steps = std::atoi(next()); o.soft_steps_set = true; }
         else if (a == "--soft-topk") o.soft_topk = std::atoi(next());
@@ -1093,6 +1101,95 @@ int main(int argc, char** argv) {
         std::string ln;
         while (std::getline(pf, ln)) { std::vector<int> v = parse_ids(ln); if (!v.empty()) pl.push_back(std::move(v)); }
         return par_selftest(eng, pl, o.gen, o.max_tokens);
+    }
+    if (!o.navigate_gamma_file.empty()) {
+        // ORBIS-JEPA R51 supplement: causal ORBIS-PREDICT -> ORBIS-ENERGY -> ORBIS-NAVIGATE intervention.
+        // G_gamma_sum predicts the next target pre-head state z_hat = 0.5*(z_mtp + z_pre) from causal states
+        // and the self-predicted token; before each target output head the raw pre-head state z_actual is
+        // blended toward z_hat: z_corr = z_actual + lambda*(z_hat - z_actual); energy = ||z_actual - z_hat||/||z_hat||.
+        if (!use_mtp) { std::fprintf(stderr, "--navigate-gamma-file needs --mtp MTP.strata\n"); return 2; }
+        const int NG = std::max(1, o.navigate_gen);
+        const float lambda = o.navigate_lambda;
+        if (lambda < 0.0f || lambda > 1.0f) { std::fprintf(stderr, "--navigate-lambda must be in [0,1]\n"); return 2; }
+        std::vector<std::vector<int>> plist;
+        std::ifstream pf(o.navigate_gamma_file);
+        if (!pf) { std::fprintf(stderr, "cannot read %s\n", o.navigate_gamma_file.c_str()); return 1; }
+        std::string line;
+        while (std::getline(pf, line)) { std::vector<int> v = parse_ids(line); if (!v.empty()) plist.push_back(std::move(v)); }
+        std::ofstream rout;
+        if (!o.navigate_out.empty()) { rout.open(o.navigate_out, std::ios::trunc); if (!rout) { std::fprintf(stderr, "cannot write %s\n", o.navigate_out.c_str()); return 1; } }
+        std::vector<float> prev_prompt_zpre;
+        for (size_t pi = 0; pi < plist.size(); ++pi) {
+            const std::vector<int>& prompt = plist[pi];
+            const int P = static_cast<int>(prompt.size());
+            if (P < 1) continue;
+            eng.reset(); mtp.reset(); eng.clear_prehead_goal();
+            int cur = -1; int done = 0;
+            while (done < P) {
+                const int n = std::min(eo.max_tokens, P - done);
+                const bool last = (done + n == P);
+                if (!eng.forward(prompt.data() + done, n, last ? 1 : 0, nullptr, err, last ? &cur : nullptr)) { std::fprintf(stderr, "navigate prefill: %s\n", err.c_str()); return 1; }
+                std::vector<int> nt(n);
+                for (int i = 0; i + 1 < n; ++i) nt[i] = prompt[done + i + 1];
+                nt[n - 1] = last ? cur : prompt[done + n];
+                if (!mtp.step(eng.streams_dev(), nt.data(), n, done, nullptr, err)) { std::fprintf(stderr, "navigate mtp prefill: %s\n", err.c_str()); return 1; }
+                done += n;
+            }
+            std::vector<float> zpre;
+            if (!eng.last_prehead(zpre, err)) { std::fprintf(stderr, "navigate prehead pre: %s\n", err.c_str()); return 1; }
+            std::vector<int> tokens; tokens.push_back(cur);
+            std::vector<double> energies, cosines, normratios;
+            int prev = cur;
+            for (int step = 1; step < NG; ++step) {
+                if (tokens.back() == 248046 || tokens.back() == 248044) break;
+                std::vector<float> zmtp;
+                if (!mtp.prehead_to_host(mtp.last_n() - 1, zmtp, err)) { std::fprintf(stderr, "navigate mtp prehead: %s\n", err.c_str()); return 1; }
+                std::vector<float> goal(zmtp.size());
+                const std::vector<float>& cw = prev_prompt_zpre.empty() ? zpre : prev_prompt_zpre;
+                if (o.navigate_goal == "sum" || o.navigate_goal == "gamma_sum") {
+                    for (size_t i = 0; i < goal.size(); ++i) goal[i] = 0.5f * (zmtp[i] + zpre[i]);
+                } else if (o.navigate_goal == "diff" || o.navigate_goal == "gamma_diff") {
+                    for (size_t i = 0; i < goal.size(); ++i) goal[i] = 0.5f * (zmtp[i] - zpre[i]);
+                } else if (o.navigate_goal == "raw") {
+                    goal = zmtp;
+                } else if (o.navigate_goal == "wrongctx") {
+                    for (size_t i = 0; i < goal.size(); ++i) goal[i] = 0.5f * (zmtp[i] + cw[i]);
+                } else if (o.navigate_goal == "zero") {
+                    std::fill(goal.begin(), goal.end(), 0.0f);
+                } else { std::fprintf(stderr, "unknown --navigate-goal %s\n", o.navigate_goal.c_str()); return 2; }
+                if (lambda != 0.0f) eng.set_prehead_goal(goal.data(), lambda);
+                int nxt = -1;
+                if (!eng.forward(&prev, 1, 1, nullptr, err, &nxt)) { std::fprintf(stderr, "navigate forward: %s\n", err.c_str()); return 1; }
+                eng.clear_prehead_goal();
+                std::vector<float> zactual;
+                if (!eng.last_prehead(zactual, err)) { std::fprintf(stderr, "navigate actual prehead: %s\n", err.c_str()); return 1; }
+                double dif = 0.0, ng = 0.0, na = 0.0, dot = 0.0;
+                for (size_t i = 0; i < goal.size(); ++i) {
+                    const double d = static_cast<double>(zactual[i]) - static_cast<double>(goal[i]);
+                    dif += d * d; ng += static_cast<double>(goal[i]) * goal[i];
+                    na += static_cast<double>(zactual[i]) * zactual[i];
+                    dot += static_cast<double>(zactual[i]) * goal[i];
+                }
+                energies.push_back(std::sqrt(dif) / std::max(1e-12, std::sqrt(ng)));
+                cosines.push_back(dot / std::max(1e-12, std::sqrt(na * ng)));
+                normratios.push_back(std::sqrt(na) / std::max(1e-12, std::sqrt(ng)));
+                zpre = zactual;
+                tokens.push_back(nxt);
+                prev = nxt;
+                if (nxt == 248046 || nxt == 248044) break;
+                if (!mtp.step(eng.streams_dev(), &nxt, 1, P + step - 1, nullptr, err)) { std::fprintf(stderr, "navigate mtp step: %s\n", err.c_str()); return 1; }
+            }
+            prev_prompt_zpre = zpre;
+            std::ostream& os = rout ? static_cast<std::ostream&>(rout) : std::cout;
+            os << "{\"prompt_index\":" << pi << ",\"prompt_tokens\":" << P << ",\"lambda\":" << lambda << ",\"goal\":\"" << o.navigate_goal << "\",\"tokens\":[";
+            for (size_t i = 0; i < tokens.size(); ++i) os << (i ? "," : "") << tokens[i];
+            os << "],\"energies\":["; for (size_t i = 0; i < energies.size(); ++i) os << (i ? "," : "") << energies[i];
+            os << "],\"cosines\":["; for (size_t i = 0; i < cosines.size(); ++i) os << (i ? "," : "") << cosines[i];
+            os << "],\"norm_ratios\":["; for (size_t i = 0; i < normratios.size(); ++i) os << (i ? "," : "") << normratios[i];
+            os << "]}\n";
+            os.flush();
+        }
+        return 0;
     }
     if (!o.soft_feedback_dir.empty()) {
         // ORBIS-JEPA R42-C/R43: continuous soft-token feedback. Each step computes p = top-k softmax(logits / T),

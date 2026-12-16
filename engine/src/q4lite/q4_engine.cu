@@ -41,6 +41,13 @@ __global__ void k_latent_lerp(float* h, const float* anchor, float alpha, size_t
     const size_t i = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) + static_cast<size_t>(threadIdx.x);
     if (i < total) h[i] = anchor[i] + alpha * (h[i] - anchor[i]);
 }
+
+// ORBIS-JEPA R51 supplement (ORBIS-NAVIGATE): blend the pre-head state x (D floats) toward causal goal g:
+// x <- x + lambda*(g - x), applied only to the last row before FWHT/lm_head.
+__global__ void k_prehead_blend(float* x, const float* goal, float lambda, int D) {
+    const int i = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+    if (i < D) x[i] = x[i] + lambda * (goal[i] - x[i]);
+}
 // Q10 GPU-resident factorized residual: basis [rank*HD] and scaled coefficients
 // [n_entries*rank] stay on the device; only int32 entry ids per row are transferred.
 __global__ void k_engram_inject_lowrank(float* h, const int32_t* entry_ids, const float* basis,
@@ -292,6 +299,9 @@ struct Q4Engine::Impl {
     std::unique_ptr<LoopAdapter> loop;   // opt.loop_passes >= 2
     bool loop_bypass = false;            // set_loop_bypass: the stock single pass
     float *loop_anchor = nullptr, *loop_mprev = nullptr;   // [max_tokens, hc*D]: the core's input state, the previous pass's exit state
+    float *d_prehead_goal = nullptr, *d_prehead_raw = nullptr;   // ORBIS-NAVIGATE: [D] causal pre-head goal and raw last-row pre-head state
+    bool prehead_goal_on = false;
+    float prehead_lambda = 0.0f;
     strata::kernels::PleTable* ple = nullptr;
     PleHash hash;
     int32_t ple_ctx[2];
@@ -559,7 +569,8 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
               dalloc(&I.xr, M * D, "xr", err) && dalloc(&I.rlog, M * c.n_exp, "rlog", err) && dalloc(&I.rw, M * c.top_k, "rw", err) && dalloc(&I.ridx, M * c.top_k, "ridx", err) &&
               dalloc(&I.sh_a, M * c.I_shared, "sh_a", err) && dalloc(&I.sh_y, M * D, "sh_y", err) && dalloc(&I.sg, M, "sg", err) &&
               dalloc(&I.lg, static_cast<size_t>(opt.logits_rows) * c.V, "logits", err) && dalloc(&I.xlast, static_cast<size_t>(std::max(opt.logits_rows, bw::enabled(opt.device) ? 64 : 1)) * D, "xlast", err) &&
-              dalloc(&I.rot, M * HD, "rot", err) && dalloc(&I.trot, M * c.hc_rank, "trot", err) && dalloc(&I.shr, M * c.I_shared, "shr", err);
+              dalloc(&I.rot, M * HD, "rot", err) && dalloc(&I.trot, M * c.hc_rank, "trot", err) && dalloc(&I.shr, M * c.I_shared, "shr", err) &&
+              dalloc(&I.d_prehead_goal, D, "prehead goal", err) && dalloc(&I.d_prehead_raw, D, "prehead raw", err);
     if (!ok) return false;
     if (use_alias) {
         // Phase 2 PR 2.4: PLE temporary buffers written/consumed strictly inside f_ple(il==1) (ple_embr..ple_gv)
@@ -961,6 +972,8 @@ void Q4Engine::destroy() {
     if (I.loop) { I.loop->destroy(); I.loop.reset(); }
     if (I.loop_anchor) { cudaFree(I.loop_anchor); I.loop_anchor = nullptr; }
     if (I.loop_mprev) { cudaFree(I.loop_mprev); I.loop_mprev = nullptr; }
+    if (I.d_prehead_goal) { cudaFree(I.d_prehead_goal); I.d_prehead_goal = nullptr; }
+    if (I.d_prehead_raw) { cudaFree(I.d_prehead_raw); I.d_prehead_raw = nullptr; }
     gpu::grouped_free(I.moe.gw);
     gpu::dense_release();
     if (I.moe.ctr) { cudaFree(I.moe.ctr); I.moe.ctr = nullptr; }
@@ -1028,6 +1041,18 @@ void Q4Engine::destroy() {
 }
 
 void Q4Engine::set_loop_bypass(bool b) { p_->loop_bypass = b; }
+void Q4Engine::set_prehead_goal(const float* goal, float lambda) {
+    if (!p_ || !m_ || !p_->d_prehead_goal || !goal) { if (p_) p_->prehead_goal_on = false; return; }
+    cudaMemcpy(p_->d_prehead_goal, goal, static_cast<size_t>(m_->cfg.D) * sizeof(float), cudaMemcpyHostToDevice);
+    p_->prehead_lambda = lambda;
+    p_->prehead_goal_on = true;
+}
+void Q4Engine::clear_prehead_goal() { if (p_) p_->prehead_goal_on = false; }
+bool Q4Engine::last_prehead(std::vector<float>& out, std::string& err) {
+    if (!p_ || !m_ || !p_->d_prehead_raw) { err = "last_prehead: buffer missing"; return false; }
+    out.resize(static_cast<size_t>(m_->cfg.D));
+    return cu_ok(cudaMemcpy(out.data(), p_->d_prehead_raw, out.size() * sizeof(float), cudaMemcpyDeviceToHost), "prehead raw D2H", err);
+}
 bool Q4Engine::set_engram_adapter_coeff(const std::vector<float>& coeff, std::string& err) {
     if (!p_ || !p_->engram) { err = "engram extension not loaded"; return false; }
     return p_->engram->set_adapter_coeff(coeff, err);
@@ -1936,6 +1961,15 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                               (argmax_out != nullptr || (I.win_req && !I.win_sample) || I.tree_req);
     auto f_final = [&](cudaStream_t st) {
         f_hc_read(m_->mixer, false, st);
+        if (I.d_prehead_raw && N >= 1) {
+            cudaMemcpyAsync(I.d_prehead_raw, I.x + static_cast<size_t>(N - 1) * D, static_cast<size_t>(D) * sizeof(float), cudaMemcpyDeviceToDevice, st);
+        }
+        if (I.prehead_goal_on && I.d_prehead_goal && I.prehead_lambda != 0.0f && N >= 1) {
+            const int pb_threads = 256;
+            const int pb_blocks = (D + pb_threads - 1) / pb_threads;
+            k_prehead_blend<<<static_cast<unsigned>(pb_blocks), static_cast<unsigned>(pb_threads), 0, st>>>(
+                I.x + static_cast<size_t>(N - 1) * D, I.d_prehead_goal, I.prehead_lambda, D);
+        }
         if (n_logits > 0 && I.seg) {   // the last row of each segment that wants logits
             for (int j = 0; j < n_logits; ++j) cudaMemcpyAsync(I.xr + static_cast<size_t>(j) * D, I.x + static_cast<size_t>(I.sg_lrow[j]) * D, static_cast<size_t>(D) * sizeof(float), cudaMemcpyDeviceToDevice, st);
             L::fwht128(I.xr, I.xlast, n_logits, D, st);
