@@ -38,6 +38,8 @@ struct EngineOptions {
     std::vector<KvElastic*> kv_elastic_more;   // elastic KV: the KvElastic of slots 1..N-1 (kv_elastic is slot 0's), owned by the caller
     int loop_passes = 0;         // the owner's Loop (q4_loop.hpp): 0 = off (today's code path), 2 / 3 = recurrent core passes; CUDA graphs are off with it
     bool latent_core = false;    // ORBIS-JEPA R47: frozen fixed-point core carry (no LoopAdapter, no trained params; loop_passes = total core passes)
+    int latent_ranges_n = 0;     // ORBIS-JEPA R48: optional disjoint extra-pass layer ranges (pairs [start,end)); empty = single [loop_core_start,loop_core_end)
+    int latent_ranges[8][2] = {{0, 0}};
     std::string loop_file;       // Qwen4-35B-A3B-Loop.safetensors
     std::string loop_coda = "universal";   // coda LoRA set: "compact" for the Compact tier, "universal" for Balanced / Ultra
     int loop_core_start = 12, loop_core_end = 28;   // set from the file when it is loaded (the mixers' extra state slots follow it)

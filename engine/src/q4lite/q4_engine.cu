@@ -2875,8 +2875,14 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             if (!run_layer(il)) return false;
         for (int p = 1; p < T; ++p) {
             I.mix->set_pass(p);
-            for (int il = cs; il < ce; ++il)
-                if (!run_layer(il)) { I.mix->set_pass(0); return false; }
+            if (opt.latent_ranges_n > 0) {
+                for (int ri = 0; ri < opt.latent_ranges_n; ++ri)
+                    for (int il = opt.latent_ranges[ri][0]; il < opt.latent_ranges[ri][1]; ++il)
+                        if (!run_layer(il)) { I.mix->set_pass(0); return false; }
+            } else {
+                for (int il = cs; il < ce; ++il)
+                    if (!run_layer(il)) { I.mix->set_pass(0); return false; }
+            }
         }
         I.mix->set_pass(0);
         for (int il = ce; il < c.n_layers; ++il)

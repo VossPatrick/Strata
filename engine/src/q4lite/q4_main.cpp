@@ -96,6 +96,7 @@ float soft_temp = 1.0f;
     std::string loop_file, loop_coda = "auto";   // the owner's Loop (--loop N --loop-file PATH [--loop-coda auto|universal|compact]); auto: compact on the Compact tier, universal otherwise
     int loop_passes = 0;
     int latent_core_steps = 0, latent_core_start = 12, latent_core_end = 28;   // ORBIS-JEPA R47 frozen same-domain core carry (no LoopAdapter/trained params)
+    std::string latent_core_ranges;   // ORBIS-JEPA R48: optional extra-pass ranges like "8-12,20-24" (disjoint, ascending)
     // pictures (q4_vision.hpp): --vision Vision.strata; the weights go to the card at the first picture (a picture that does not fit is read by the CPU encoder)
     std::string vision, vision_device = "auto", encode_image;   // --vision FILE, --vision-device auto|gpu|cpu, --encode-image PICTURE --out FILE (SVE1 record, the reader's own output: the gate against strata-vision)
     long long vision_max_pixels = 0;    // --vision-max-pixels N (the default budget is 1024 picture tokens = 1,048,576 pixels)
@@ -300,6 +301,7 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--latent-core-steps") o.latent_core_steps = std::atoi(next());   // ORBIS-JEPA R47: total frozen core passes (>=2); no loop file
         else if (a == "--latent-core-start") o.latent_core_start = std::atoi(next());
         else if (a == "--latent-core-end") o.latent_core_end = std::atoi(next());
+        else if (a == "--latent-core-ranges") o.latent_core_ranges = next();
         else if (const int ar = ignored_flag_arity(a); ar >= 0) {
             std::string w = a;
             if (ar > 0) { w += " "; w += next(); }
@@ -700,6 +702,27 @@ int main(int argc, char** argv) {
         eo.loop_core_start = o.latent_core_start;
         eo.loop_core_end = o.latent_core_end;
         eo.loop_file.clear();
+        if (!o.latent_core_ranges.empty()) {
+            int mn = 1000000, mx = -1, nr = 0;
+            size_t pos = 0;
+            while (pos < o.latent_core_ranges.size() && nr < 8) {
+                size_t comma = o.latent_core_ranges.find(',', pos);
+                std::string part = o.latent_core_ranges.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+                int a = 0, b = 0;
+                if (std::sscanf(part.c_str(), "%d-%d", &a, &b) != 2 || a < 0 || b > 40 || a >= b) {
+                    std::fprintf(stderr, "--latent-core-ranges: bad range '%s' (expected L-R within 0..40)\n", part.c_str()); return 2;
+                }
+                eo.latent_ranges[nr][0] = a; eo.latent_ranges[nr][1] = b;
+                if (a < mn) mn = a; if (b > mx) mx = b;
+                ++nr;
+                if (comma == std::string::npos) break;
+                pos = comma + 1;
+            }
+            if (nr == 0) { std::fprintf(stderr, "--latent-core-ranges: empty ranges\n"); return 2; }
+            eo.latent_ranges_n = nr;
+            eo.loop_core_start = mn;
+            eo.loop_core_end = mx;
+        }
     } else if (o.loop_passes >= 2) {   // the owner's Loop; CUDA graphs and MTP are off while it runs
         if (o.loop_file.empty()) { std::fprintf(stderr, "--loop %d needs --loop-file Qwen4-35B-A3B-Loop.safetensors\n", o.loop_passes); return 2; }
         std::string tier = man.tier;
