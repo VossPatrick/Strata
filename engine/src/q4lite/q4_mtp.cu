@@ -1135,6 +1135,7 @@ std::string Q4Mtp::profile_report(bool reset) {
 
 const float* Q4Mtp::streams() const { return p_->Rm; }
 const float* Q4Mtp::last_stream() const { return p_->last_n > 0 ? p_->Rsel : nullptr; }
+int Q4Mtp::last_n() const { return p_->last_n; }
 
 bool Q4Mtp::streams_to_host(std::vector<float>& out, int rows, std::string& err) {
     Impl& I = *p_;

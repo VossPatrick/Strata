@@ -68,7 +68,8 @@ using namespace strata::q4lite;
 
 namespace {
 struct Opts {
-    std::string model, ple, ids_csv, ids_file, jobs, out, capture_dir, mtp, prompts, mtp_capture_dir, mtp_logits_dir;
+    std::string model, ple, ids_csv, ids_file, jobs, out, capture_dir, mtp, prompts, mtp_capture_dir, mtp_logits_dir, mtp_autorollout_dir;
+int mtp_autorollout_steps = 0;
     std::string adelic_solve;        // --adelic-solve FILE: A0 native certificate (no model/GPU)
     std::string causal_solve;        // --causal-solve FILE: native M2/A4 causal visible-prefix trace + A0 certificates
     std::string causal_projection;   // --causal-projection FILE: R29/R33 serve feature->adapter-coeff projection (rank features [mode], then features lines)
@@ -219,6 +220,8 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--mtp") o.mtp = next();
         else if (a == "--mtp-capture-dir") o.mtp_capture_dir = next();   // ORBIS-JEPA R41: dump MTP intermediate streams for jobs
         else if (a == "--mtp-logits-dir") o.mtp_logits_dir = next();   // ORBIS-JEPA R42-A: dump target + MTP full-vocab logits for jobs
+        else if (a == "--mtp-autorollout-dir") o.mtp_autorollout_dir = next();   // ORBIS-JEPA R42-B/D: autonomous MTP rollout without teacher-forced future tokens
+        else if (a == "--mtp-autorollout-steps") o.mtp_autorollout_steps = std::atoi(next());
         else if (a == "--draft") o.draft_kind = next();
         else if (a == "--draft-model" || a == "--dflash2") o.dflash2 = next();
         else if (a == "--draft-vocab" || a == "--mtp-draft-vocab") o.draft_vocab = next();
@@ -1040,6 +1043,85 @@ int main(int argc, char** argv) {
         std::string ln;
         while (std::getline(pf, ln)) { std::vector<int> v = parse_ids(ln); if (!v.empty()) pl.push_back(std::move(v)); }
         return par_selftest(eng, pl, o.gen, o.max_tokens);
+    }
+    if (use_mtp && !o.mtp_autorollout_dir.empty()) {
+        // ORBIS-JEPA R42-B/D: autonomous MTP chain. Only the target prompt is given; the first MTP input token is the
+        // target's own greedy next token, later inputs are MTP's own predicted tokens (no teacher-forced future tokens).
+        if (o.ids_csv.empty()) { std::fprintf(stderr, "--mtp-autorollout-dir needs --ids <prompt ids>\n"); return 2; }
+        const std::vector<int> prompt = parse_ids(o.ids_csv);
+        if (prompt.empty()) { std::fprintf(stderr, "--mtp-autorollout: empty prompt\n"); return 2; }
+        const int P = static_cast<int>(prompt.size());
+        const int K = o.mtp_autorollout_steps > 0 ? o.mtp_autorollout_steps : 4;
+        if (K < 1 || K > 32) { std::fprintf(stderr, "--mtp-autorollout-steps must be 1..32\n"); return 2; }
+        std::error_code ec;
+        std::filesystem::create_directories(o.mtp_autorollout_dir, ec);
+        eng.reset();
+        mtp.reset();
+        int cur = -1;
+        std::vector<int> drafts(K, -1);
+        int step = 0;
+        auto dump_step = [&](int stp, int pos, int input_tok, int pred_tok) -> bool {
+            const int last_n = mtp.last_n();
+            if (last_n < 1) { std::fprintf(stderr, "autorollout: no MTP rows at step %d\n", stp); return false; }
+            std::vector<float> rm;
+            if (!mtp.streams_to_host(rm, last_n, err)) { std::fprintf(stderr, "autorollout rm: %s\n", err.c_str()); return false; }
+            const int HD = static_cast<int>(rm.size() / last_n);
+            std::vector<float> row_rm(rm.end() - HD, rm.end());
+            std::vector<float> row_lg;
+            if (!mtp.logits_to_host(last_n - 1, row_lg, err)) { std::fprintf(stderr, "autorollout logits: %s\n", err.c_str()); return false; }
+            char b[64];
+            std::snprintf(b, sizeof b, "/step%02d.Rm.f32", stp);
+            { std::ofstream f(o.mtp_autorollout_dir + b, std::ios::binary); f.write(reinterpret_cast<const char*>(row_rm.data()), static_cast<std::streamsize>(row_rm.size() * sizeof(float))); }
+            std::snprintf(b, sizeof b, "/step%02d.logits.f32", stp);
+            { std::ofstream f(o.mtp_autorollout_dir + b, std::ios::binary); f.write(reinterpret_cast<const char*>(row_lg.data()), static_cast<std::streamsize>(row_lg.size() * sizeof(float))); }
+            std::ofstream man(o.mtp_autorollout_dir + "/manifest.jsonl", std::ios::app);
+            man << "{\"step\":" << stp << ",\"position\":" << pos << ",\"input_token\":" << input_tok
+                << ",\"predicted_token\":" << pred_tok << ",\"rows\":" << last_n << ",\"rm_width\":" << HD
+                << ",\"logits_width\":" << row_lg.size() << ",\"teacher_forced_next_token\":false}\n";
+            return true;
+        };
+        int done = 0;
+        while (done < P) {
+            const int n = std::min(eo.max_tokens > 0 ? eo.max_tokens : 256, P - done);
+            const bool last = done + n == P;
+            if (!eng.forward(prompt.data() + done, n, last ? 1 : 0, nullptr, err, last ? &cur : nullptr)) {
+                std::fprintf(stderr, "autorollout prefill: %s\n", err.c_str()); return 1;
+            }
+            std::vector<int> nt(n);
+            for (int i = 0; i + 1 < n; ++i) nt[i] = prompt[done + i + 1];
+            nt[n - 1] = last ? cur : prompt[done + n];
+            if (!mtp.step(eng.streams_dev(), nt.data(), n, done, nullptr, err)) {
+                std::fprintf(stderr, "autorollout mtp prefill: %s\n", err.c_str()); return 1;
+            }
+            done += n;
+        }
+        // MTP KV is primed for prompt positions 0..P-1; the last row consumed R_{P-1} and the target's greedy token cur.
+        // Compute the first draft token from that last row via logits_to_host (logits already include the existing final mixer + lm_head).
+        {
+            std::vector<float> lg0;
+            if (!mtp.logits_to_host(mtp.last_n() - 1, lg0, err)) { std::fprintf(stderr, "autorollout logits0: %s\n", err.c_str()); return 1; }
+            drafts[0] = static_cast<int>(std::max_element(lg0.begin(), lg0.end()) - lg0.begin());
+            if (!dump_step(0, P - 1, cur, drafts[0])) return 1;
+            step = 1;
+        }
+        const int q = eng.pos() - 1;
+        for (int j = 1; j < K; ++j) {
+            const int prev = drafts[j - 1];
+            if (!mtp.step(mtp.last_stream(), &prev, 1, q + j, &drafts[j], err)) {
+                std::fprintf(stderr, "autorollout mtp step %d: %s\n", j, err.c_str()); return 1;
+            }
+            if (!dump_step(step, q + j, prev, drafts[j])) return 1;
+            ++step;
+        }
+        std::ofstream man(o.mtp_autorollout_dir + "/manifest.jsonl", std::ios::app);
+        man << "{\"summary\":true,\"prompt_tokens\":" << P << ",\"target_first_token\":" << cur << ",\"steps\":" << K
+            << ",\"tokens\":[";
+        for (int j = 0; j < K; ++j) man << (j ? "," : "") << drafts[j];
+        man << "]}\n";
+        std::printf("autorollout prompt=%d target_first=%d K=%d tokens=", P, cur, K);
+        for (int j = 0; j < K; ++j) std::printf("%s%d", j ? "," : "", drafts[j]);
+        std::printf("\n");
+        return 0;
     }
     if (!o.ids_csv.empty() || !o.prompts.empty()) {
         std::vector<std::vector<int>> plist;

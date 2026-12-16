@@ -66,6 +66,7 @@ public:
     bool streams_to_host(std::vector<float>& out, int rows, std::string& err);
     // ORBIS-JEPA R42-A: compute MTP full-vocab logits for row `row` (0..last_n-1) using the existing final hyper-connection mixer + target lm_head.
     bool logits_to_host(int row, std::vector<float>& out, std::string& err);
+    int last_n() const;
 
     // ---- graph-based speculative cycle (K drafts per round).  After prefill: spec_prime(pn = the first position of the next window, d1 = the first draft from the last
     // prefill step) chains the other drafts.  Each round, after Q4Engine::spec_launch(window of K + 1): spec_enqueue_wait runs (graphs) the refresh window with the true
