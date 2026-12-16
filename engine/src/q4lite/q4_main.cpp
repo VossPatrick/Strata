@@ -71,7 +71,8 @@ struct Opts {
     std::string model, ple, ids_csv, ids_file, jobs, out, capture_dir, mtp, prompts;
     std::string adelic_solve;        // --adelic-solve FILE: A0 native certificate (no model/GPU)
     std::string causal_solve;        // --causal-solve FILE: native M2/A4 causal visible-prefix trace + A0 certificates
-    std::string causal_projection;   // --causal-projection FILE: R29 serve feature->adapter-coeff projection (rank features, then features lines)
+    std::string causal_projection;   // --causal-projection FILE: R29/R33 serve feature->adapter-coeff projection (rank features [mode], then features lines)
+    std::string causal_proof;        // --causal-proof-ledger FILE: R33 ORBXPROOF1 admission gate for CAUSAL facts
     std::string draft_kind, dflash2, draft_vocab, draft_tap, draft_fallback, lookup_sizes;
     float draft_conf = -1.0f;           // --draft-conf F (default 0.35 on sm_120 under STRATA_BW_Q4=1, else 0.0)
     int df2_tree_n = -1;                // --tree 0|1 or window width (-1 = auto 16 when bw::tree16_on else 8)
@@ -271,6 +272,7 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--adelic-solve") o.adelic_solve = next();
         else if (a == "--causal-solve") o.causal_solve = next();
         else if (a == "--causal-projection") o.causal_projection = next();
+        else if (a == "--causal-proof-ledger") o.causal_proof = next();
         else if (a == "--loop" || a == "--loop-passes") o.loop_passes = std::atoi(next());   // (--loop-passes / --loop-adapter: the names the other engines and the app use)
         else if (a == "--loop-file" || a == "--loop-adapter") o.loop_file = next();
         else if (a == "--loop-coda") o.loop_coda = next();
@@ -910,12 +912,25 @@ int main(int argc, char** argv) {
         if (!o.causal_projection.empty()) {
             std::ifstream pf(o.causal_projection);
             if (!pf) { std::fprintf(stderr, "causal-projection: cannot open %s\n", o.causal_projection.c_str()); return 1; }
-            int rank = 0, feats = 0;
+            int rank = 0, feats = 0, mode = 0;
             if (!(pf >> rank >> feats) || rank <= 0 || feats <= 0 || rank > 64 || feats > 256) { std::fprintf(stderr, "causal-projection: bad header\n"); return 1; }
+            std::string mstr;
+            if (pf >> mstr) {
+                char* mend = nullptr; long mv = std::strtol(mstr.c_str(), &mend, 10);
+                if (!mend || *mend != '\0' || mv < 0 || mv > 1) { std::fprintf(stderr, "causal-projection: bad mode\n"); return 1; }
+                mode = static_cast<int>(mv);
+            }
+            if (mode == 1 && feats != 32) { std::fprintf(stderr, "causal-projection: mode1 requires features=32\n"); return 1; }
             std::vector<float> W(static_cast<size_t>(rank) * static_cast<size_t>(feats));
             for (size_t i = 0; i < W.size(); ++i) if (!(pf >> W[i])) { std::fprintf(stderr, "causal-projection: short matrix\n"); return 1; }
-            sc.causal_rank = rank; sc.causal_features = feats; sc.causal_W = std::move(W);
-            std::fprintf(stderr, "q4lite serve: causal projection loaded rank=%d features=%d (%s)\n", rank, feats, o.causal_projection.c_str());
+            sc.causal_rank = rank; sc.causal_features = feats; sc.causal_mode = mode; sc.causal_W = std::move(W);
+            std::fprintf(stderr, "q4lite serve: causal projection loaded rank=%d features=%d mode=%d (%s)\n", rank, feats, mode, o.causal_projection.c_str());
+        }
+        if (!o.causal_proof.empty()) {
+            std::string perr;
+            if (!strata::q4lite::causal_proof_load(o.causal_proof, perr)) { std::fprintf(stderr, "%s\n", perr.c_str()); return 1; }
+            sc.causal_proof_required = true;
+            std::fprintf(stderr, "q4lite serve: causal proof ledger loaded (%s)\n", o.causal_proof.c_str());
         }
         sc.loop_passes = eo.loop_passes;
         sc.chunk = o.max_tokens;

@@ -68,9 +68,10 @@ struct ServeCfg {
     Q4Vision* vision = nullptr;                       // --vision: the picture reader (header checked, weights on the card at the first picture); null = pictures are off (ERR image)
     int64_t prefill_yield_tokens = 0;                 // STRATA_PREFILL_YIELD_TOKENS / --prefill-yield-tokens (q4_serve_batch.hpp): 0 = off (every pass reads `chunk` tokens)
     bool prefill_yield_exact = false;                 // STRATA_PREFILL_YIELD_TOKENS_EXACT: whole chunks only (prefill_yield.hpp)
-    // R29 causal A0 prefix hook: feature->adapter-coeff projection loaded from --causal-projection FILE
-    int causal_rank = 0, causal_features = 0;
+    // R29/R33 causal A0 prefix hook: feature->adapter-coeff projection loaded from --causal-projection FILE
+    int causal_rank = 0, causal_features = 0, causal_mode = 0;
     std::vector<float> causal_W;                      // [features * rank]
+    bool causal_proof_required = false;               // --causal-proof-ledger was provided: admit via ORBXPROOF1
 };
 
 namespace serve_detail {
@@ -477,18 +478,63 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             } else if (cfg.causal_W.empty() || cfg.causal_rank <= 0 || cfg.causal_features <= 0) {
                 causal_abstain("no_causal_projection_loaded", hnow, 1);
             } else {
-                unsigned long long val = 0;
-                std::string cerr;
-                if (causal_known_value(causal_text, causal_var, val, cerr) && val < static_cast<unsigned long long>(cfg.causal_features)) {
-                    std::vector<float> coeff(size_t(cfg.causal_W.size()) / size_t(cfg.causal_features), 0.0f);
-                    for (int r = 0; r < (int)coeff.size(); ++r) coeff[size_t(r)] = cfg.causal_W[size_t(val) * size_t(coeff.size()) + size_t(r)];
-                    std::string serr;
-                    if (E.set_engram_adapter_coeff(coeff, serr)) {
-                        std::string cs;
-                        for (size_t r = 0; r < coeff.size(); ++r) { char b2[40]; std::snprintf(b2, sizeof b2, "%s%.6g", r ? "," : "", static_cast<double>(coeff[r])); cs += b2; }
-                        std::fprintf(stderr, "q4lite engram causal: hit=1 prefix_match=1 var=%s value=%llu layer=39 site=last_prompt_token gate=1 active_rows=1 proof=A0_NATIVE_CERT_VERIFIED prefix_fnv=%016llx coeff=[%s]\n",
-                                     causal_var.c_str(), val, static_cast<unsigned long long>(hnow), cs.c_str());
-                    } else causal_abstain(serr.c_str(), hnow, 1);
+                CausalFactInfo info; std::string cerr;
+                if (causal_known_info(causal_text, causal_var, info, cerr)) {
+                    const unsigned long long val = info.value;
+                    const int F = cfg.causal_features;
+                    const int R = static_cast<int>(cfg.causal_W.size()) / F;
+                    std::vector<float> feat;
+                    bool feat_ok = true;
+                    if (cfg.causal_mode == 0) {
+                        if (val >= static_cast<unsigned long long>(F)) feat_ok = false;
+                        else { feat.assign(size_t(F), 0.0f); feat[size_t(val)] = 1.0f; }
+                    } else if (cfg.causal_mode == 1) {
+                        if (F != 32) feat_ok = false;
+                        else {
+                            feat.assign(32, 0.0f);
+                            if (val < 16) feat[size_t(val)] = 1.0f;
+                            for (int b = 0; b < 8; ++b) if ((val >> b) & 1ULL) feat[size_t(16 + b)] = 1.0f;
+                            int w = info.width > 0 ? info.width : 0;
+                            if (w == 8) feat[24] = 1.0f; else if (w == 16) feat[25] = 1.0f;
+                            else if (w == 32) feat[26] = 1.0f; else if (w == 64) feat[27] = 1.0f;
+                            feat[28] = std::min(1.0f, static_cast<float>(info.n_constraints) / 8.0f);
+                            if (info.has_known_bits_mask && w > 0) {
+                                int kc = 0; for (int b = 0; b < 64 && b < w; ++b) if ((info.known_bits_mask >> b) & 1ULL) ++kc;
+                                feat[29] = static_cast<float>(kc) / static_cast<float>(w);
+                            }
+                            int pc = 0; for (int b = 0; b < 8; ++b) if ((val >> b) & 1ULL) ++pc;
+                            feat[30] = static_cast<float>(pc) / 8.0f;
+                            feat[31] = 1.0f;
+                        }
+                    } else feat_ok = false;
+                    std::string proof = "A0_NATIVE_CERT_VERIFIED";
+                    std::string perr;
+                    bool abstained = false;
+                    if (feat_ok && cfg.causal_proof_required) {
+                        if (causal_proof_admit(hnow, causal_var, val, perr)) proof = "ORBXPROOF1_ADMITTED";
+                        else { causal_abstain(perr.c_str(), hnow, 1); feat_ok = false; abstained = true; }
+                    }
+                    if (!feat_ok) {
+                        if (!abstained) {
+                            if (cfg.causal_mode != 0 && cfg.causal_mode != 1) causal_abstain("unsupported_causal_feature_mode", hnow, 1);
+                            else if (cfg.causal_mode == 1) causal_abstain("feature_count_mismatch_mode1", hnow, 1);
+                            else causal_abstain("feature_out_of_range", hnow, 1);
+                        }
+                    } else {
+                        std::vector<float> coeff(size_t(R), 0.0f);
+                        for (int f = 0; f < F; ++f) {
+                            const float fv = feat[size_t(f)];
+                            if (fv == 0.0f) continue;
+                            for (int r = 0; r < R; ++r) coeff[size_t(r)] += fv * cfg.causal_W[size_t(f) * size_t(R) + size_t(r)];
+                        }
+                        std::string serr;
+                        if (E.set_engram_adapter_coeff(coeff, serr)) {
+                            std::string cs;
+                            for (size_t r = 0; r < coeff.size(); ++r) { char b2[40]; std::snprintf(b2, sizeof b2, "%s%.6g", r ? "," : "", static_cast<double>(coeff[r])); cs += b2; }
+                            std::fprintf(stderr, "q4lite engram causal: hit=1 prefix_match=1 var=%s value=%llu mode=%d layer=39 site=last_prompt_token gate=1 active_rows=1 proof=%s prefix_fnv=%016llx coeff=[%s]\n",
+                                         causal_var.c_str(), val, cfg.causal_mode, proof.c_str(), static_cast<unsigned long long>(hnow), cs.c_str());
+                        } else causal_abstain(serr.c_str(), hnow, 1);
+                    }
                 } else causal_abstain(cerr.empty() ? "unknown_value" : cerr.c_str(), hnow, 1);
             }
             causal_armed = false;

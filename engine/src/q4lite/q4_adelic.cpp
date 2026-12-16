@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include "q4_adelic.hpp"
 
 using u32 = uint32_t;
 using u64 = uint64_t;
@@ -880,6 +881,233 @@ bool causal_known_value(const std::string& text, const std::string& var, unsigne
     try { value = std::stoull(vs); } catch (...) { err = "fact_value_overflow"; return false; }
     err.clear();
     return true;
+}
+
+bool causal_known_info(const std::string& text, const std::string& var, CausalFactInfo& out, std::string& err) {
+    out = CausalFactInfo();
+    std::string js = causal_solve_text(text, err);
+    if (!err.empty()) return false;
+    std::string needle = "\"var\":\"" + var + "\"";
+    size_t pos = js.rfind(needle);
+    if (pos == std::string::npos) { err = "fact_var_not_found"; return false; }
+    size_t ob = js.rfind('{', pos);
+    size_t oe = js.find('}', pos);
+    if (ob == std::string::npos || oe == std::string::npos) { err = "fact_object_not_found"; return false; }
+    std::string obj = js.substr(ob, oe - ob + 1);
+    if (obj.find("\"known\":true") == std::string::npos) { err = "fact_not_known"; return false; }
+    size_t vp = obj.find("\"value\":\"");
+    if (vp == std::string::npos) { err = "fact_value_missing"; return false; }
+    size_t v0 = vp + 9, v1 = obj.find('"', v0);
+    if (v1 == std::string::npos) { err = "fact_value_malformed"; return false; }
+    std::string vs = obj.substr(v0, v1 - v0);
+    if (vs.empty()) { err = "fact_value_empty"; return false; }
+    for (char ch : vs) if (ch < '0' || ch > '9') { err = "fact_value_nonnumeric"; return false; }
+    try { out.value = std::stoull(vs); } catch (...) { err = "fact_value_overflow"; return false; }
+    size_t wp = obj.find("\"width\":");
+    if (wp != std::string::npos) out.width = std::atoi(obj.c_str() + wp + 8);
+    size_t kp = obj.find("\"known_bits_mask\":\"");
+    if (kp != std::string::npos) {
+        size_t k0 = kp + 19, k1 = obj.find('"', k0);
+        if (k1 != std::string::npos && k1 > k0) {
+            try { out.known_bits_mask = std::stoull(obj.substr(k0, k1 - k0)); out.has_known_bits_mask = true; } catch (...) {}
+        }
+    }
+    size_t nap = js.rfind("\"native_a0\":{");
+    if (nap != std::string::npos) {
+        size_t rp = js.find("\"r\":", nap);
+        if (rp != std::string::npos && rp < nap + 240) out.n_constraints = std::atoi(js.c_str() + rp + 4);
+    }
+    err.clear();
+    return true;
+}
+
+namespace {
+struct CausalProofFact {
+    uint32_t schema = 0;
+    uint32_t key_len = 0;
+    uint32_t tokens[8] = {};
+    uint64_t value = 0;
+    uint64_t mask = 0;
+};
+struct CausalProofState {
+    bool loaded = false;
+    uint64_t scope = 0;
+    uint32_t width = 0;
+    std::vector<CausalProofFact> facts;
+};
+CausalProofState g_causal_proof;
+}
+
+void causal_proof_clear() { g_causal_proof = CausalProofState(); }
+bool causal_proof_loaded() { return g_causal_proof.loaded; }
+
+bool causal_proof_load(const std::string& path, std::string& err) {
+    causal_proof_clear();
+    auto fail = [&](const std::string& msg) { causal_proof_clear(); err = "causal proof-ledger: " + msg + " in " + path; return false; };
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return fail("cannot open");
+    if (std::fseek(f, 0, SEEK_END) != 0) { std::fclose(f); return fail("seek failed"); }
+    long sz = std::ftell(f);
+    if (sz < 56 || sz > (512L << 20)) { std::fclose(f); return fail("bad file size"); }
+    if (std::fseek(f, 0, SEEK_SET) != 0) { std::fclose(f); return fail("seek failed"); }
+    std::vector<uint8_t> buf(static_cast<size_t>(sz));
+    if (std::fread(buf.data(), 1, buf.size(), f) != buf.size()) { std::fclose(f); return fail("short read"); }
+    std::fclose(f);
+    if (std::memcmp(buf.data(), "ORBXPROF", 8) != 0) return fail("bad magic");
+    const uint8_t* p = buf.data() + 8;
+    const uint8_t* end = buf.data() + buf.size();
+    auto rd32 = [&](uint32_t& v) -> bool { if (end - p < 4) return false; std::memcpy(&v, p, 4); p += 4; return true; };
+    auto rd64 = [&](uint64_t& v) -> bool { if (end - p < 8) return false; std::memcpy(&v, p, 8); p += 8; return true; };
+    uint32_t version = 0, header_bytes = 0, width = 0, n_leaves = 0, n_relations = 0, n_facts = 0, res0 = 0, res1 = 0;
+    uint64_t scope = 0, payload_hash = 0;
+    if (!rd32(version) || !rd32(header_bytes) || !rd32(width) || !rd32(n_leaves) || !rd32(n_relations) ||
+        !rd32(n_facts) || !rd32(res0) || !rd32(res1) || !rd64(scope) || !rd64(payload_hash)) return fail("truncated header");
+    if (version != 1 || header_bytes != 56 || res0 != 0 || res1 != 0) return fail("bad version/header/reserved");
+    if (width < 1 || width > 64 || n_leaves < 1 || n_leaves > 4096 || static_cast<uint64_t>(width) * n_leaves > 64)
+        return fail("unsupported leaf layout");
+    if (n_relations < 1 || n_relations > 4096 || n_facts < 1 || n_facts > 65536) return fail("bad counts");
+    uint64_t fnv = 14695981039346656037ull;
+    for (const uint8_t* q = p; q < end; ++q) { fnv ^= *q; fnv *= 1099511628211ull; }
+    if (fnv != payload_hash) return fail("payload hash mismatch");
+    const uint64_t wmask = (width == 64) ? ~0ull : ((1ull << width) - 1ull);
+    std::vector<uint64_t> leaf_known(n_leaves), leaf_val(n_leaves);
+    for (uint32_t i = 0; i < n_leaves; ++i) {
+        if (!rd64(leaf_known[i]) || !rd64(leaf_val[i])) return fail("truncated leaves");
+        if ((leaf_known[i] & ~wmask) || (leaf_val[i] & ~wmask) || (leaf_val[i] & ~leaf_known[i]))
+            return fail("invalid leaf known mask/value");
+    }
+    struct Node { uint32_t kind, a, b; uint64_t imm; };
+    struct Relation { std::vector<Node> nodes; };
+    std::vector<Relation> rels(n_relations);
+    for (uint32_t r = 0; r < n_relations; ++r) {
+        uint32_t nn = 0;
+        if (!rd32(nn) || nn < 1 || nn > 1024) return fail("bad relation node count");
+        rels[r].nodes.resize(nn);
+        for (uint32_t j = 0; j < nn; ++j) {
+            Node nd{};
+            if (!rd32(nd.kind) || !rd32(nd.a) || !rd32(nd.b) || !rd64(nd.imm)) return fail("truncated node");
+            if (nd.kind > 7) return fail("unsupported relation node kind");
+            if (nd.kind == 2 || nd.kind == 4 || nd.kind == 5 || nd.kind == 6 || nd.kind == 7) {
+                if (nd.a >= j) return fail("node child out of order");
+            } else if (nd.kind == 3) {
+                if (nd.a >= j || nd.b >= j) return fail("binary child out of order");
+            } else if (nd.kind == 0) {
+                if (nd.a > n_leaves) return fail("input slot out of range");
+            } else if (nd.kind == 1) {
+                if (nd.imm > wmask) return fail("literal out of width");
+            }
+            if ((nd.kind == 4 && nd.imm > wmask) || ((nd.kind == 5 || nd.kind == 6 || nd.kind == 7) && (nd.imm >= width)))
+                return fail("operator constant out of range");
+            rels[r].nodes[j] = nd;
+        }
+    }
+    struct Row { uint64_t mask; uint8_t c; bool unk = false; };
+    using Rows = std::vector<Row>;
+    uint64_t allowed_mask = 0, packed_vals = 0;
+    for (uint32_t i = 0; i < n_leaves; ++i) {
+        allowed_mask |= leaf_known[i] << (i * width);
+        packed_vals |= leaf_val[i] << (i * width);
+    }
+    auto parity64 = [](uint64_t x) { x ^= x >> 32; x ^= x >> 16; x ^= x >> 8; x ^= x >> 4; x ^= x >> 2; x ^= x >> 1; return static_cast<uint32_t>(x & 1u); };
+    auto eval_rel = [&](uint32_t rid, const Rows& prev, bool has_prev, Rows& out, std::string& why) -> bool {
+        const auto& nodes = rels[rid].nodes;
+        std::vector<Rows> vals(nodes.size());
+        for (size_t j = 0; j < nodes.size(); ++j) {
+            const Node& nd = nodes[j];
+            Rows cur(width);
+            if (nd.kind == 0) {
+                if (nd.a == 0) {
+                    if (!has_prev) { why = "prev used before first relation"; return false; }
+                    cur = prev;
+                } else {
+                    const uint32_t base = (nd.a - 1) * width;
+                    for (uint32_t b = 0; b < width; ++b) cur[b] = Row{1ull << (base + b), 0};
+                }
+            } else if (nd.kind == 1) {
+                for (uint32_t b = 0; b < width; ++b) cur[b] = Row{0, static_cast<uint8_t>((nd.imm >> b) & 1u)};
+            } else if (nd.kind == 2) {
+                for (uint32_t b = 0; b < width; ++b) { const Row& x = vals[nd.a][b]; cur[b] = Row{x.mask, static_cast<uint8_t>(x.c ^ 1u), x.unk}; }
+            } else if (nd.kind == 3) {
+                for (uint32_t b = 0; b < width; ++b) { const Row& x = vals[nd.a][b]; const Row& y = vals[nd.b][b]; cur[b] = Row{x.mask ^ y.mask, static_cast<uint8_t>(x.c ^ y.c), x.unk || y.unk}; }
+            } else if (nd.kind == 4) {
+                for (uint32_t b = 0; b < width; ++b) { const bool keep = ((nd.imm >> b) & 1u) != 0; cur[b] = keep ? vals[nd.a][b] : Row{0, 0, false}; }
+            } else if (nd.kind == 5) {
+                const uint32_t k = static_cast<uint32_t>(nd.imm);
+                for (uint32_t b = 0; b < width; ++b) cur[b] = (b >= k) ? vals[nd.a][b - k] : Row{0, 0};
+            } else if (nd.kind == 6) {
+                const uint32_t k = static_cast<uint32_t>(nd.imm);
+                for (uint32_t b = 0; b < width; ++b) cur[b] = (b + k < width) ? vals[nd.a][b + k] : Row{0, 0};
+            } else if (nd.kind == 7) {
+                const uint32_t k = static_cast<uint32_t>(nd.imm);
+                for (uint32_t b = 0; b < width; ++b) cur[b] = vals[nd.a][(b + width - k) % width];
+            } else { why = "bad node"; return false; }
+            vals[j] = std::move(cur);
+        }
+        out = std::move(vals.back());
+        return true;
+    };
+    std::vector<CausalProofFact> facts;
+    for (uint32_t fi = 0; fi < n_facts; ++fi) {
+        uint32_t n_paths = 0, schema = 0, query_index = 0, key_len = 0, resf = 0;
+        uint64_t provenance = 0, claim_mask = 0, claim_value = 0;
+        uint32_t toks[8] = {};
+        if (!rd32(n_paths) || !rd64(provenance) || !rd32(schema) || !rd32(query_index) || !rd32(key_len) || !rd32(resf))
+            return fail("truncated fact");
+        for (int k = 0; k < 8; ++k) if (!rd32(toks[k])) return fail("truncated fact key");
+        if (!rd64(claim_mask) || !rd64(claim_value)) return fail("truncated fact proof");
+        if (resf != 0 || key_len < 1 || key_len > 8 || provenance == 0) return fail("invalid fact header");
+        for (int k = static_cast<int>(key_len); k < 8; ++k) if (toks[k] != 0) return fail("non-zero padding token");
+        if (n_paths < 1 || n_paths > 64) return fail("bad path count");
+        uint64_t rec_mask = 0, rec_value = 0;
+        for (uint32_t pi = 0; pi < n_paths; ++pi) {
+            uint32_t nr = 0;
+            if (!rd32(nr) || nr < 1 || nr > n_relations) return fail("bad path relation count");
+            Rows prev; bool has_prev = false;
+            for (uint32_t rj = 0; rj < nr; ++rj) {
+                uint32_t rid = 0;
+                if (!rd32(rid) || rid >= n_relations) return fail("path relation id out of range");
+                Rows cur; std::string why;
+                if (!eval_rel(rid, prev, has_prev, cur, why)) return fail("relation eval failed: " + why);
+                prev = std::move(cur); has_prev = true;
+            }
+            uint64_t pm = 0, pv = 0;
+            for (uint32_t b = 0; b < width; ++b) {
+                const Row& row = prev[b];
+                if (row.unk || (row.mask & ~allowed_mask) != 0) continue;
+                pm |= 1ull << b;
+                uint32_t bit = (row.c & 1u) ^ parity64(row.mask & packed_vals);
+                if (bit) pv |= 1ull << b;
+            }
+            const uint64_t overlap = rec_mask & pm;
+            if (((rec_value ^ pv) & overlap) != 0) return fail("conflicting proof paths (ambiguous)");
+            rec_mask |= pm; rec_value = (rec_value & ~pm) | pv;
+        }
+        if (claim_mask > wmask || claim_value > wmask || (claim_value & ~claim_mask) != 0) return fail("claimed proof out of range");
+        if (rec_mask != claim_mask || rec_value != claim_value) return fail("proof mask/value mismatch");
+        CausalProofFact cf; cf.schema = schema; cf.key_len = key_len; cf.value = claim_value; cf.mask = claim_mask;
+        for (int k = 0; k < 8; ++k) cf.tokens[k] = toks[k];
+        facts.push_back(cf);
+    }
+    if (p != end) return fail("trailing bytes after facts");
+    g_causal_proof.loaded = true; g_causal_proof.scope = scope; g_causal_proof.width = width; g_causal_proof.facts = std::move(facts);
+    err.clear();
+    return true;
+}
+
+bool causal_proof_admit(unsigned long long prompt_fnv, const std::string& var,
+                        unsigned long long value, std::string& err) {
+    if (!g_causal_proof.loaded) { err = "proof_ledger_not_loaded"; return false; }
+    uint32_t fh = 2166136261u;
+    for (unsigned char c : var) { fh ^= c; fh *= 16777619u; }
+    uint32_t key[3] = { static_cast<uint32_t>(prompt_fnv & 0xffffffffULL),
+                        static_cast<uint32_t>((prompt_fnv >> 32) & 0xffffffffULL), fh };
+    const uint32_t schema = 0x00CA05A1u;
+    for (const auto& f : g_causal_proof.facts) {
+        if (f.schema != schema || f.key_len != 3 || f.mask != ~0ull || f.value != value) continue;
+        if (std::memcmp(f.tokens, key, sizeof key) == 0) { err.clear(); return true; }
+    }
+    err = "proof_fact_not_admitted";
+    return false;
 }
 
 }  // namespace q4lite
