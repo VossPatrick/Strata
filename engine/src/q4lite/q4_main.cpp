@@ -68,7 +68,7 @@ using namespace strata::q4lite;
 
 namespace {
 struct Opts {
-    std::string model, ple, ids_csv, ids_file, jobs, out, capture_dir, mtp, prompts;
+    std::string model, ple, ids_csv, ids_file, jobs, out, capture_dir, mtp, prompts, mtp_capture_dir;
     std::string adelic_solve;        // --adelic-solve FILE: A0 native certificate (no model/GPU)
     std::string causal_solve;        // --causal-solve FILE: native M2/A4 causal visible-prefix trace + A0 certificates
     std::string causal_projection;   // --causal-projection FILE: R29/R33 serve feature->adapter-coeff projection (rank features [mode], then features lines)
@@ -217,6 +217,7 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--bench-window") o.bench_win = next();
         else if (a == "--reps") o.reps = std::atoi(next());
         else if (a == "--mtp") o.mtp = next();
+        else if (a == "--mtp-capture-dir") o.mtp_capture_dir = next();   // ORBIS-JEPA R41: dump MTP intermediate streams for jobs
         else if (a == "--draft") o.draft_kind = next();
         else if (a == "--draft-model" || a == "--dflash2") o.dflash2 = next();
         else if (a == "--draft-vocab" || a == "--mtp-draft-vocab") o.draft_vocab = next();
@@ -1282,6 +1283,12 @@ int main(int argc, char** argv) {
             const auto t0 = std::chrono::steady_clock::now();
             double fwd_ms = 0;   // engine time of the prefill chunks (without the host top-k of the logits)
             eng.reset();
+            if (use_mtp) mtp.reset();
+            int mtp_call = 0;
+            if (use_mtp && !o.mtp_capture_dir.empty()) {
+                std::error_code ec;
+                std::filesystem::create_directories(o.mtp_capture_dir, ec);
+            }
             // Optional activation capture dump (--capture-dir DIR): selected layers/tags only.
             const std::string cap_layers_s = [] { const char* e = std::getenv("STRATA_CAPTURE_LAYERS"); return std::string(e ? e : "0"); }();
             const std::string cap_tags_s = [] { const char* e = std::getenv("STRATA_CAPTURE_TAGS"); return std::string(e ? e : "h_in,ple_post_orig,ple_post_inject,h_out,embed"); }();
@@ -1339,6 +1346,25 @@ int main(int argc, char** argv) {
                 if (b < P - 1) eng.hint_next(ids.data() + b, std::min(o.max_tokens, P - 1 - b));
                 if (!eng.forward(ids.data() + a, n, nl, nl ? &lg : nullptr, err)) { std::fprintf(stderr, "forward: %s\n", err.c_str()); return 1; }
                 dump_caps(a, n, nl);
+                if (use_mtp && !o.mtp_capture_dir.empty()) {
+                    // ORBIS-JEPA R41: teacher-forced MTP step over this chunk: row p uses target streams after layer 39 at p and token ids[p+1].
+                    const int n_m = std::min(n, P - 1 - a);
+                    if (n_m > 0) {
+                        std::vector<int> nxt(n_m);
+                        for (int i = 0; i < n_m; ++i) nxt[i] = ids[a + i + 1];
+                        if (!mtp.step(eng.streams_dev(), nxt.data(), n_m, a, nullptr, err)) { std::fprintf(stderr, "mtp step: %s\n", err.c_str()); return 1; }
+                        std::vector<float> rm;
+                        if (!mtp.streams_to_host(rm, n_m, err)) { std::fprintf(stderr, "mtp streams: %s\n", err.c_str()); return 1; }
+                        const int mtp_width = static_cast<int>(rm.size() / n_m);
+                        const std::string mf = id + ".mtp.c" + std::to_string(mtp_call) + ".Rm.f32";
+                        std::ofstream mb(o.mtp_capture_dir + "/" + mf, std::ios::binary);
+                        mb.write(reinterpret_cast<const char*>(rm.data()), static_cast<std::streamsize>(rm.size() * sizeof(float)));
+                        std::ofstream mm(o.mtp_capture_dir + "/manifest.jsonl", std::ios::app);
+                        mm << "{\"job\":\"" << id << "\",\"call\":" << mtp_call << ",\"chunk_start\":" << a
+                           << ",\"rows\":" << n_m << ",\"width\":" << mtp_width << ",\"file\":\"" << mf << "\"}\n";
+                        ++mtp_call;
+                    }
+                }
                 fwd_ms += eng.last_forward_ms;
                 for (int r = 0; r < nl; ++r) {
                     const int row = lo_p - co + r;

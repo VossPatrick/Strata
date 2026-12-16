@@ -1136,6 +1136,15 @@ std::string Q4Mtp::profile_report(bool reset) {
 const float* Q4Mtp::streams() const { return p_->Rm; }
 const float* Q4Mtp::last_stream() const { return p_->last_n > 0 ? p_->Rsel : nullptr; }
 
+bool Q4Mtp::streams_to_host(std::vector<float>& out, int rows, std::string& err) {
+    Impl& I = *p_;
+    if (!I.Rm || rows < 1 || rows > I.last_n) { err = "MTP streams_to_host: rows out of range"; return false; }
+    const int hd = I.c.hcD();
+    out.resize(static_cast<size_t>(rows) * hd);
+    if (!cu_ok(cudaMemcpy(out.data(), I.Rm, out.size() * sizeof(float), cudaMemcpyDeviceToHost), "MTP streams D2H", err)) return false;
+    return true;
+}
+
 // One drafter pass over n rows, launch-only (no host sync, capturable) except the attention call of mode 0.
 //   ids_dev  : device token ids of the n rows (the token at position p + 1 of row p)
 //   d_R      : device streams [n][hc*D] of the rows (may be Rsel: it is consumed before Rm is written)
