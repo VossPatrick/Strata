@@ -1151,7 +1151,7 @@ bool Q4Mtp::logits_to_host(int row, std::vector<float>& out, std::string& err) {
     const int D = c.D, V = c.V, HD = c.hcD();
     if (!I.Rm || !I.tgt || row < 0 || row >= I.last_n) { err = "MTP logits_to_host: row out of range"; return false; }
     const float* Rrow = I.Rm + static_cast<size_t>(row) * static_cast<size_t>(HD);
-    hc_read(I.fhc, Rrow, 1, false, I.x);
+    I.hc_read(I.fhc, Rrow, 1, false, I.x);
     L::fwht128(I.x, I.xlast, 1, D, I.s);
     gemv_dense(I.tgt->head, I.xlast, 1, I.lg, V, I.s);
     out.resize(static_cast<size_t>(V));
