@@ -34,6 +34,13 @@ __global__ void k_engram_inject_hidden(float* h, const float* d_inj, int N, int 
     const size_t i = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) + static_cast<size_t>(threadIdx.x);
     if (i < total) h[i] += d_inj[i];
 }
+
+// ORBIS-JEPA R49: bounded native re-entry. h currently holds the stock core exit y=Y(x); anchor holds
+// the core entrance state x; set h <- x + alpha*(y-x) before the extra frozen core pass F(h).
+__global__ void k_latent_lerp(float* h, const float* anchor, float alpha, size_t total) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) + static_cast<size_t>(threadIdx.x);
+    if (i < total) h[i] = anchor[i] + alpha * (h[i] - anchor[i]);
+}
 // Q10 GPU-resident factorized residual: basis [rank*HD] and scaled coefficients
 // [n_entries*rank] stay on the device; only int32 entry ids per row are transferred.
 __global__ void k_engram_inject_lowrank(float* h, const int32_t* entry_ids, const float* basis,
@@ -794,8 +801,10 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
             if (opt.loop_core_start < 0 || opt.loop_core_end > c.n_layers || opt.loop_core_start >= opt.loop_core_end) {
                 err = "latent core: need 0 <= start < end <= n_layers"; return false;
             }
-            std::fprintf(stderr, "q4lite: R47 latent-core-carry T=%d core=[%d,%d) (frozen layers, no LoopAdapter, no trained params)\n",
-                         opt.loop_passes, opt.loop_core_start, opt.loop_core_end);
+            if (opt.latent_alpha < 0.0f || opt.latent_alpha > 1.0f) { err = "latent core: alpha must be in [0,1]"; return false; }
+            if (!dalloc(&I.loop_anchor, M * HD, "latent core anchor", err)) return false;
+            std::fprintf(stderr, "q4lite: R47/R49 latent-core-carry T=%d core=[%d,%d) alpha=%.4f (frozen layers, no LoopAdapter, no trained params)\n",
+                         opt.loop_passes, opt.loop_core_start, opt.loop_core_end, opt.latent_alpha);
         } else {
             I.loop.reset(new LoopAdapter);
             if (!I.loop->load(opt.loop_file, opt.loop_coda, opt.loop_passes, c.D, c.hc, c.n_layers, opt.max_tokens, opt.device, err)) return false;
@@ -2871,9 +2880,20 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         // trained parameters), runs the frozen core layers again with their own per-pass mixer state slots,
         // then the coda runs once and the output head is applied only after all internal steps.
         const int cs = opt.loop_core_start, ce = opt.loop_core_end, T = opt.loop_passes;
-        for (int il = 0; il < ce; ++il)
+        const size_t hb = static_cast<size_t>(N) * HD * sizeof(float);
+        if (cs == 0) cudaMemcpyAsync(I.loop_anchor, I.h, hb, cudaMemcpyDeviceToDevice, s);
+        for (int il = 0; il < ce; ++il) {
             if (!run_layer(il)) return false;
+            if (il == cs - 1) cudaMemcpyAsync(I.loop_anchor, I.h, hb, cudaMemcpyDeviceToDevice, s);
+        }
+        const size_t total_h = static_cast<size_t>(N) * static_cast<size_t>(HD);
+        const int lerp_threads = 256;
+        const int lerp_blocks = static_cast<int>((total_h + lerp_threads - 1) / lerp_threads);
         for (int p = 1; p < T; ++p) {
+            if (opt.latent_alpha < 0.999999f) {
+                k_latent_lerp<<<static_cast<unsigned>(lerp_blocks), static_cast<unsigned>(lerp_threads), 0, s>>>(
+                    I.h, I.loop_anchor, opt.latent_alpha, total_h);
+            }
             I.mix->set_pass(p);
             if (opt.latent_ranges_n > 0) {
                 for (int ri = 0; ri < opt.latent_ranges_n; ++ri)

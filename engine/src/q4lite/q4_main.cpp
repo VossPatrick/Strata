@@ -97,6 +97,7 @@ float soft_temp = 1.0f;
     int loop_passes = 0;
     int latent_core_steps = 0, latent_core_start = 12, latent_core_end = 28;   // ORBIS-JEPA R47 frozen same-domain core carry (no LoopAdapter/trained params)
     std::string latent_core_ranges;   // ORBIS-JEPA R48: optional extra-pass ranges like "8-12,20-24" (disjoint, ascending)
+    float latent_core_alpha = 1.0f;   // ORBIS-JEPA R49: bounded re-entry x_alpha = x + alpha*(y-x), default 1 = existing carry
     // pictures (q4_vision.hpp): --vision Vision.strata; the weights go to the card at the first picture (a picture that does not fit is read by the CPU encoder)
     std::string vision, vision_device = "auto", encode_image;   // --vision FILE, --vision-device auto|gpu|cpu, --encode-image PICTURE --out FILE (SVE1 record, the reader's own output: the gate against strata-vision)
     long long vision_max_pixels = 0;    // --vision-max-pixels N (the default budget is 1024 picture tokens = 1,048,576 pixels)
@@ -302,6 +303,7 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--latent-core-start") o.latent_core_start = std::atoi(next());
         else if (a == "--latent-core-end") o.latent_core_end = std::atoi(next());
         else if (a == "--latent-core-ranges") o.latent_core_ranges = next();
+        else if (a == "--latent-core-alpha") o.latent_core_alpha = static_cast<float>(std::atof(next()));
         else if (const int ar = ignored_flag_arity(a); ar >= 0) {
             std::string w = a;
             if (ar > 0) { w += " "; w += next(); }
@@ -699,6 +701,7 @@ int main(int argc, char** argv) {
         if (!o.mtp.empty()) { std::fprintf(stderr, "q4lite: --latent-core-steps: the MTP drafter is off while latent core carry runs\n"); o.mtp.clear(); }
         eo.loop_passes = o.latent_core_steps;
         eo.latent_core = true;
+        eo.latent_alpha = o.latent_core_alpha;
         eo.loop_core_start = o.latent_core_start;
         eo.loop_core_end = o.latent_core_end;
         eo.loop_file.clear();
