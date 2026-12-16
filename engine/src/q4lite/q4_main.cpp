@@ -39,6 +39,7 @@
 #include "strata/kernels/qsa_select.hpp"
 #include "q4_halo.hpp"
 
+#include <cmath>
 #ifdef _WIN32
 #include <io.h>
 #else
@@ -68,7 +69,7 @@ using namespace strata::q4lite;
 
 namespace {
 struct Opts {
-    std::string model, ple, ids_csv, ids_file, jobs, out, capture_dir, mtp, prompts, mtp_capture_dir, mtp_logits_dir, mtp_autorollout_dir, soft_feedback_dir;
+    std::string model, ple, ids_csv, ids_file, jobs, out, capture_dir, mtp, prompts, mtp_capture_dir, mtp_logits_dir, mtp_autorollout_dir, soft_feedback_dir, mtp_score_dir;
 int mtp_autorollout_steps = 0;
 int soft_steps = 0, soft_topk = 8;
 float soft_temp = 1.0f;
@@ -222,6 +223,7 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--mtp") o.mtp = next();
         else if (a == "--mtp-capture-dir") o.mtp_capture_dir = next();   // ORBIS-JEPA R41: dump MTP intermediate streams for jobs
         else if (a == "--mtp-logits-dir") o.mtp_logits_dir = next();   // ORBIS-JEPA R42-A: dump target + MTP full-vocab logits for jobs
+        else if (a == "--mtp-score-dir") o.mtp_score_dir = next();     // ORBIS-JEPA R44: compact per-row MTP NLL/top-1 scores for selected rows (no full-vocab dump)
         else if (a == "--mtp-autorollout-dir") o.mtp_autorollout_dir = next();   // ORBIS-JEPA R42-B/D: autonomous MTP rollout without teacher-forced future tokens
         else if (a == "--mtp-autorollout-steps") o.mtp_autorollout_steps = std::atoi(next());
         else if (a == "--soft-feedback-dir") o.soft_feedback_dir = next();   // ORBIS-JEPA R42-C/R43: fixed untrained soft-token feedback z=E^T p
@@ -1426,6 +1428,11 @@ int main(int argc, char** argv) {
             if (const auto* tv = j.get("targets"); tv && tv->t == strata::ling32::json::JVal::Arr) {
                 for (const auto& v : tv->a) job_targets.push_back(static_cast<int>(v.i()));
             }
+            int mtp_score_start = -1, mtp_score_count = -1;
+            if (const auto* sv = j.get("mtp_score_start"); sv && sv->t == strata::ling32::json::JVal::Num) mtp_score_start = static_cast<int>(sv->i());
+            if (const auto* cv = j.get("mtp_score_count"); cv && cv->t == strata::ling32::json::JVal::Num) mtp_score_count = static_cast<int>(cv->i());
+            std::vector<int> mscore_row, mscore_true, mscore_top1;
+            std::vector<float> mscore_nll, mscore_top1p;
             const int P = static_cast<int>(ids.size());
             if (co + rows > P - 1 || rows > eo.max_tokens) { std::fprintf(stderr, "job %s: bad cont_offset / rows\n", id.c_str()); return 1; }
             const auto t0 = std::chrono::steady_clock::now();
@@ -1440,6 +1447,10 @@ int main(int argc, char** argv) {
             if (use_mtp && !o.mtp_logits_dir.empty()) {
                 std::error_code ec;
                 std::filesystem::create_directories(o.mtp_logits_dir, ec);
+            }
+            if (use_mtp && !o.mtp_score_dir.empty()) {
+                std::error_code ec;
+                std::filesystem::create_directories(o.mtp_score_dir, ec);
             }
             // Optional activation capture dump (--capture-dir DIR): selected layers/tags only.
             const std::string cap_layers_s = [] { const char* e = std::getenv("STRATA_CAPTURE_LAYERS"); return std::string(e ? e : "0"); }();
@@ -1498,43 +1509,67 @@ int main(int argc, char** argv) {
                 if (b < P - 1) eng.hint_next(ids.data() + b, std::min(o.max_tokens, P - 1 - b));
                 if (!eng.forward(ids.data() + a, n, nl, nl ? &lg : nullptr, err)) { std::fprintf(stderr, "forward: %s\n", err.c_str()); return 1; }
                 dump_caps(a, n, nl);
-                if (use_mtp && !o.mtp_capture_dir.empty()) {
-                    // ORBIS-JEPA R41: teacher-forced MTP step over this chunk: row p uses target streams after layer 39 at p and token ids[p+1].
+                if (use_mtp && (!o.mtp_capture_dir.empty() || !o.mtp_score_dir.empty())) {
+                    // ORBIS-JEPA R41/R44: teacher-forced MTP step over this chunk: row p uses target streams after layer 39 at p and token ids[p+1].
                     const int n_m = std::min(n, P - 1 - a);
                     if (n_m > 0) {
                         std::vector<int> nxt(n_m);
                         for (int i = 0; i < n_m; ++i) nxt[i] = ids[a + i + 1];
                         if (!mtp.step(eng.streams_dev(), nxt.data(), n_m, a, nullptr, err)) { std::fprintf(stderr, "mtp step: %s\n", err.c_str()); return 1; }
-                        std::vector<float> rm;
-                        if (!mtp.streams_to_host(rm, n_m, err)) { std::fprintf(stderr, "mtp streams: %s\n", err.c_str()); return 1; }
-                        const int mtp_width = static_cast<int>(rm.size() / n_m);
-                        const std::string mf = id + ".mtp.c" + std::to_string(mtp_call) + ".Rm.f32";
-                        std::ofstream mb(o.mtp_capture_dir + "/" + mf, std::ios::binary);
-                        mb.write(reinterpret_cast<const char*>(rm.data()), static_cast<std::streamsize>(rm.size() * sizeof(float)));
-                        std::ofstream mm(o.mtp_capture_dir + "/manifest.jsonl", std::ios::app);
-                        mm << "{\"job\":\"" << id << "\",\"call\":" << mtp_call << ",\"chunk_start\":" << a
-                           << ",\"rows\":" << n_m << ",\"width\":" << mtp_width << ",\"file\":\"" << mf << "\"}\n";
-                        if (!o.mtp_logits_dir.empty()) {
-                            // ORBIS-JEPA R42-A: MTP full-vocab logits for each MTP row + target full-vocab logits of this chunk.
-                            const int Vv = V;
-                            const std::string mlf = id + ".mtp.c" + std::to_string(mtp_call) + ".logits.f32";
-                            {
-                                std::ofstream ml(o.mtp_logits_dir + "/" + mlf, std::ios::binary);
-                                for (int i = 0; i < n_m; ++i) {
-                                    std::vector<float> row_lg;
-                                    if (!mtp.logits_to_host(i, row_lg, err)) { std::fprintf(stderr, "mtp logits: %s\n", err.c_str()); return 1; }
-                                    ml.write(reinterpret_cast<const char*>(row_lg.data()), static_cast<std::streamsize>(row_lg.size() * sizeof(float)));
+                        if (!o.mtp_capture_dir.empty()) {
+                            std::vector<float> rm;
+                            if (!mtp.streams_to_host(rm, n_m, err)) { std::fprintf(stderr, "mtp streams: %s\n", err.c_str()); return 1; }
+                            const int mtp_width = static_cast<int>(rm.size() / n_m);
+                            const std::string mf = id + ".mtp.c" + std::to_string(mtp_call) + ".Rm.f32";
+                            std::ofstream mb(o.mtp_capture_dir + "/" + mf, std::ios::binary);
+                            mb.write(reinterpret_cast<const char*>(rm.data()), static_cast<std::streamsize>(rm.size() * sizeof(float)));
+                            std::ofstream mm(o.mtp_capture_dir + "/manifest.jsonl", std::ios::app);
+                            mm << "{\"job\":\"" << id << "\",\"call\":" << mtp_call << ",\"chunk_start\":" << a
+                               << ",\"rows\":" << n_m << ",\"width\":" << mtp_width << ",\"file\":\"" << mf << "\"}\n";
+                            if (!o.mtp_logits_dir.empty()) {
+                                // ORBIS-JEPA R42-A: MTP full-vocab logits for each MTP row + target full-vocab logits of this chunk.
+                                const int Vv = V;
+                                const std::string mlf = id + ".mtp.c" + std::to_string(mtp_call) + ".logits.f32";
+                                {
+                                    std::ofstream ml(o.mtp_logits_dir + "/" + mlf, std::ios::binary);
+                                    for (int i = 0; i < n_m; ++i) {
+                                        std::vector<float> row_lg;
+                                        if (!mtp.logits_to_host(i, row_lg, err)) { std::fprintf(stderr, "mtp logits: %s\n", err.c_str()); return 1; }
+                                        ml.write(reinterpret_cast<const char*>(row_lg.data()), static_cast<std::streamsize>(row_lg.size() * sizeof(float)));
+                                    }
+                                }
+                                std::ofstream lm(o.mtp_logits_dir + "/manifest.jsonl", std::ios::app);
+                                lm << "{\"job\":\"" << id << "\",\"kind\":\"mtp\",\"chunk_start\":" << a << ",\"rows\":" << n_m
+                                   << ",\"width\":" << Vv << ",\"file\":\"" << mlf << "\"}\n";
+                                if (nl > 0) {
+                                    const std::string tlf = id + ".target.c" + std::to_string(mtp_call) + ".logits.f32";
+                                    std::ofstream tl(o.mtp_logits_dir + "/" + tlf, std::ios::binary);
+                                    tl.write(reinterpret_cast<const char*>(lg.data()), static_cast<std::streamsize>(static_cast<size_t>(nl) * Vv * sizeof(float)));
+                                    lm << "{\"job\":\"" << id << "\",\"kind\":\"target\",\"chunk_start\":" << a << ",\"rows\":" << nl
+                                       << ",\"width\":" << Vv << ",\"file\":\"" << tlf << "\"}\n";
                                 }
                             }
-                            std::ofstream lm(o.mtp_logits_dir + "/manifest.jsonl", std::ios::app);
-                            lm << "{\"job\":\"" << id << "\",\"kind\":\"mtp\",\"chunk_start\":" << a << ",\"rows\":" << n_m
-                               << ",\"width\":" << Vv << ",\"file\":\"" << mlf << "\"}\n";
-                            if (nl > 0) {
-                                const std::string tlf = id + ".target.c" + std::to_string(mtp_call) + ".logits.f32";
-                                std::ofstream tl(o.mtp_logits_dir + "/" + tlf, std::ios::binary);
-                                tl.write(reinterpret_cast<const char*>(lg.data()), static_cast<std::streamsize>(static_cast<size_t>(nl) * Vv * sizeof(float)));
-                                lm << "{\"job\":\"" << id << "\",\"kind\":\"target\",\"chunk_start\":" << a << ",\"rows\":" << nl
-                                   << ",\"width\":" << Vv << ",\"file\":\"" << tlf << "\"}\n";
+                        }
+                        if (!o.mtp_score_dir.empty()) {
+                            // ORBIS-JEPA R44: compact MTP NLL/top-1 for rows p in [mtp_score_start, mtp_score_start+mtp_score_count).
+                            const int first_p = (mtp_score_start >= 0) ? mtp_score_start : 0;
+                            const int end_p = (mtp_score_count >= 0) ? (first_p + mtp_score_count) : P;
+                            for (int i = 0; i < n_m; ++i) {
+                                const int p = a + i;
+                                if (p < first_p || p >= end_p) continue;
+                                std::vector<float> row_lg;
+                                if (!mtp.logits_to_host(i, row_lg, err)) { std::fprintf(stderr, "mtp score logits: %s\n", err.c_str()); return 1; }
+                                const int true_tok = (p + 2 < P) ? ids[p + 2] : -1;
+                                double mx = -1e300; int top1 = 0;
+                                for (int v = 0; v < V; ++v) { const double val = row_lg[v]; if (val > mx) { mx = val; top1 = v; } }
+                                double sum = 0.0;
+                                for (int v = 0; v < V; ++v) sum += std::exp(static_cast<double>(row_lg[v]) - mx);
+                                const double lse_v = mx + std::log(sum);
+                                mscore_row.push_back(p);
+                                mscore_true.push_back(true_tok);
+                                mscore_nll.push_back((true_tok >= 0 && true_tok < V) ? static_cast<float>(lse_v - static_cast<double>(row_lg[true_tok])) : 0.0f);
+                                mscore_top1.push_back(top1);
+                                mscore_top1p.push_back(static_cast<float>(std::exp(static_cast<double>(row_lg[top1]) - lse_v)));
                             }
                         }
                         ++mtp_call;
@@ -1551,6 +1586,20 @@ int main(int argc, char** argv) {
                     topk_row(l, V, K, top_ids.data() + static_cast<size_t>(row) * K, top_lg.data() + static_cast<size_t>(row) * K, lse[row]);
                 }
                 a = b;
+            }
+            if (use_mtp && !o.mtp_score_dir.empty() && !mscore_row.empty()) {
+                std::ofstream ms(o.mtp_score_dir + "/" + id + ".mtp_score.json");
+                ms << "{\"job\":\"" << id << "\",\"rows\":[";
+                for (size_t i = 0; i < mscore_row.size(); ++i) ms << (i ? "," : "") << mscore_row[i];
+                ms << "],\"true\":[";
+                for (size_t i = 0; i < mscore_true.size(); ++i) ms << (i ? "," : "") << mscore_true[i];
+                ms << "],\"nll\":[";
+                for (size_t i = 0; i < mscore_nll.size(); ++i) ms << (i ? "," : "") << mscore_nll[i];
+                ms << "],\"top1\":[";
+                for (size_t i = 0; i < mscore_top1.size(); ++i) ms << (i ? "," : "") << mscore_top1[i];
+                ms << "],\"top1p\":[";
+                for (size_t i = 0; i < mscore_top1p.size(); ++i) ms << (i ? "," : "") << mscore_top1p[i];
+                ms << "]}\n";
             }
             // the last position alone (R39 streams)
             if (!eng.forward(ids.data() + (P - 1), 1, 0, nullptr, err)) { std::fprintf(stderr, "forward: %s\n", err.c_str()); return 1; }
