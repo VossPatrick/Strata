@@ -789,14 +789,22 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     I.moe.tc_min_n = opt.moe_tc_min_tokens;
     I.moe.tc_mode = opt.moe_tc_mode;
     I.moe.tc = opt.moe_tc > 0 && gpu::grouped_tc_available(opt.device);   // the expert codes are read per call (the experts may be loaded after init)
-    if (opt.loop_passes >= 2) {   // the owner's Loop: loaded before the mixers so that they know the core range
-        I.loop.reset(new LoopAdapter);
-        if (!I.loop->load(opt.loop_file, opt.loop_coda, opt.loop_passes, c.D, c.hc, c.n_layers, opt.max_tokens, opt.device, err)) return false;
-        opt.loop_core_start = I.loop->core_start();
-        opt.loop_core_end = I.loop->core_end();
-        if (!dalloc(&I.loop_anchor, M * HD, "loop anchor", err) || !dalloc(&I.loop_mprev, M * HD, "loop mprev", err)) return false;
+    if (opt.loop_passes >= 2) {   // the owner's Loop or ORBIS-JEPA R47 frozen latent core carry: loaded before the mixers so that they know the core range
+        if (opt.latent_core) {
+            if (opt.loop_core_start < 0 || opt.loop_core_end > c.n_layers || opt.loop_core_start >= opt.loop_core_end) {
+                err = "latent core: need 0 <= start < end <= n_layers"; return false;
+            }
+            std::fprintf(stderr, "q4lite: R47 latent-core-carry T=%d core=[%d,%d) (frozen layers, no LoopAdapter, no trained params)\n",
+                         opt.loop_passes, opt.loop_core_start, opt.loop_core_end);
+        } else {
+            I.loop.reset(new LoopAdapter);
+            if (!I.loop->load(opt.loop_file, opt.loop_coda, opt.loop_passes, c.D, c.hc, c.n_layers, opt.max_tokens, opt.device, err)) return false;
+            opt.loop_core_start = I.loop->core_start();
+            opt.loop_core_end = I.loop->core_end();
+            if (!dalloc(&I.loop_anchor, M * HD, "loop anchor", err) || !dalloc(&I.loop_mprev, M * HD, "loop mprev", err)) return false;
+            std::fprintf(stderr, "q4lite: %s\n", I.loop->summary().c_str());
+        }
         I.graphs = false;   // the decode graphs know nothing of the extra passes
-        std::fprintf(stderr, "q4lite: %s\n", I.loop->summary().c_str());
     }
     I.mix = make_mixers();
     if (!I.mix || !I.mix->init(model, opt, err)) {
@@ -2749,7 +2757,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     capture(-1, "embed", I.x, D);
     sec("embed");
     const bool loop_run = I.loop != nullptr && !I.loop_bypass;
-    const bool use_hc_bf16 = (I.h_bf16 != nullptr && I.hc_rstd != nullptr) && N >= 64 && !opt.capture && !loop_run &&
+    const bool latent_run = opt.latent_core && opt.loop_passes >= 2 && !I.loop_bypass;
+    const bool use_hc_bf16 = (I.h_bf16 != nullptr && I.hc_rstd != nullptr) && N >= 64 && !opt.capture && !loop_run && !latent_run &&
                              !I.win_mode && !I.batch && !I.seg && D == 2048 && c.hc == 4 && c.hc_rank == 256 &&
                              !(I.engram && I.engram->adapter_loaded());   // R21: keep f32 residual stream addressable for arbitrary-layer adapter injection
     auto f_hc_read_bf16 = [&](const HcWeights& hw, bool scatter_prev, bool want_xr, cudaStream_t st) {
@@ -2793,7 +2802,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         } else {
             f_hc_read(Ly.hc_attn, true, s);
         }
-        if (specmoeoff::more_prefetch_on() && I.spec_off.hybrid_ready() && !I.batch && !I.seg && !opt.capture && !loop_run && N >= 1 && N <= 16 && m_->experts_host > 0 && !m_->stager) {
+        if (specmoeoff::more_prefetch_on() && I.spec_off.hybrid_ready() && !I.batch && !I.seg && !opt.capture && !loop_run && !latent_run && N >= 1 && N <= 16 && m_->experts_host > 0 && !m_->stager) {
             I.spec_off.more_prefetch_next(*m_, il, N, I.x, s);
         }
         if (I.d_taps && il < 64 && I.tap_slot[il] >= 0) {
@@ -2819,7 +2828,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         }
         sec("hc_pre");
         capture(il, "mlp_x", I.x, D);
-        const bool fuse_pf_mi = !use_hc_bf16 && bw::enabled(opt.device) && !loop_run && !opt.capture && has_data(Ly.hc_mlp.inject);
+        const bool fuse_pf_mi = !use_hc_bf16 && bw::enabled(opt.device) && !loop_run && !latent_run && !opt.capture && has_data(Ly.hc_mlp.inject);
         f_moe(il, s, fuse_pf_mi);
         if (!stage_err.empty()) { err = stage_err; return false; }
         if (loop_run) I.loop->lora_add(1, loop_pass, il, I.x, I.y, N, s);   // mlp LoRA on the MoE block's output
@@ -2849,13 +2858,29 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         capture(il, "h_out", I.h, HD);
         return true;
     };
-    if (!loop_run) {
+    if (!loop_run && !latent_run) {
         for (int il = 0; il < c.n_layers; ++il)
             if (!run_layer(il)) return false;
         if (use_hc_bf16) {
             if (bf16_pending_scatter) { gpu::hc_inject_bf16(I.h_bf16, I.y, I.raw, c.hc, D, N, s); bf16_pending_scatter = false; }
             gpu::hc_bf16_to_f32(I.h_bf16, I.h, static_cast<size_t>(N) * HD, s);
         }
+    } else if (latent_run) {
+        // ORBIS-JEPA R47: frozen same-domain residual core carry. Pass 0 runs the stock prelude+core; each
+        // extra pass keeps the evolved hyper-connection residual state h (no anchor reset, no mixer, no
+        // trained parameters), runs the frozen core layers again with their own per-pass mixer state slots,
+        // then the coda runs once and the output head is applied only after all internal steps.
+        const int cs = opt.loop_core_start, ce = opt.loop_core_end, T = opt.loop_passes;
+        for (int il = 0; il < ce; ++il)
+            if (!run_layer(il)) return false;
+        for (int p = 1; p < T; ++p) {
+            I.mix->set_pass(p);
+            for (int il = cs; il < ce; ++il)
+                if (!run_layer(il)) { I.mix->set_pass(0); return false; }
+        }
+        I.mix->set_pass(0);
+        for (int il = ce; il < c.n_layers; ++il)
+            if (!run_layer(il)) return false;
     } else {
         // the owner's Loop (q4_loop.hpp): the stock pass over the prelude and the core, T - 1 extra core passes from the core's input state, then the coda
         LoopAdapter& LA = *I.loop;
