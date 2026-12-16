@@ -72,6 +72,7 @@ struct Opts {
     std::string model, ple, ids_csv, ids_file, jobs, out, capture_dir, mtp, prompts, mtp_capture_dir, mtp_logits_dir, mtp_autorollout_dir, soft_feedback_dir, mtp_score_dir;
 int mtp_autorollout_steps = 0;
 int soft_steps = 0, soft_topk = 8;
+bool soft_steps_set = false;   // ORBIS-JEPA R47: --soft-steps 0 is a true zero-step control (do not default to 4)
 float soft_temp = 1.0f;
     std::string adelic_solve;        // --adelic-solve FILE: A0 native certificate (no model/GPU)
     std::string causal_solve;        // --causal-solve FILE: native M2/A4 causal visible-prefix trace + A0 certificates
@@ -228,7 +229,7 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--mtp-autorollout-dir") o.mtp_autorollout_dir = next();   // ORBIS-JEPA R42-B/D: autonomous MTP rollout without teacher-forced future tokens
         else if (a == "--mtp-autorollout-steps") o.mtp_autorollout_steps = std::atoi(next());
         else if (a == "--soft-feedback-dir") o.soft_feedback_dir = next();   // ORBIS-JEPA R42-C/R43: fixed untrained soft-token feedback z=E^T p
-        else if (a == "--soft-steps") o.soft_steps = std::atoi(next());
+        else if (a == "--soft-steps") { o.soft_steps = std::atoi(next()); o.soft_steps_set = true; }
         else if (a == "--soft-topk") o.soft_topk = std::atoi(next());
         else if (a == "--soft-temp") o.soft_temp = static_cast<float>(std::atof(next()));
         else if (a == "--draft") o.draft_kind = next();
@@ -1076,7 +1077,8 @@ int main(int argc, char** argv) {
         const int P = static_cast<int>(prompt.size());
         if (P < 1) { std::fprintf(stderr, "--soft-feedback: empty prompt\n"); return 2; }
         if (P > eo.max_tokens) { std::fprintf(stderr, "--soft-feedback: prompt %d > max_tokens %d\n", P, eo.max_tokens); return 2; }
-        const int K = o.soft_steps > 0 ? o.soft_steps : 4;
+        const int K = o.soft_steps_set ? o.soft_steps : 4;
+        if (K < 0) { std::fprintf(stderr, "--soft-steps must be >= 0\n"); return 2; }
         std::error_code ec;
         std::filesystem::create_directories(o.soft_feedback_dir, ec);
         eng.reset();
