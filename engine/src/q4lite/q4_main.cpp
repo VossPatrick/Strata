@@ -68,7 +68,7 @@ using namespace strata::q4lite;
 
 namespace {
 struct Opts {
-    std::string model, ple, ids_csv, ids_file, jobs, out, capture_dir, mtp, prompts, mtp_capture_dir;
+    std::string model, ple, ids_csv, ids_file, jobs, out, capture_dir, mtp, prompts, mtp_capture_dir, mtp_logits_dir;
     std::string adelic_solve;        // --adelic-solve FILE: A0 native certificate (no model/GPU)
     std::string causal_solve;        // --causal-solve FILE: native M2/A4 causal visible-prefix trace + A0 certificates
     std::string causal_projection;   // --causal-projection FILE: R29/R33 serve feature->adapter-coeff projection (rank features [mode], then features lines)
@@ -218,6 +218,7 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--reps") o.reps = std::atoi(next());
         else if (a == "--mtp") o.mtp = next();
         else if (a == "--mtp-capture-dir") o.mtp_capture_dir = next();   // ORBIS-JEPA R41: dump MTP intermediate streams for jobs
+        else if (a == "--mtp-logits-dir") o.mtp_logits_dir = next();   // ORBIS-JEPA R42-A: dump target + MTP full-vocab logits for jobs
         else if (a == "--draft") o.draft_kind = next();
         else if (a == "--draft-model" || a == "--dflash2") o.dflash2 = next();
         else if (a == "--draft-vocab" || a == "--mtp-draft-vocab") o.draft_vocab = next();
@@ -1289,6 +1290,10 @@ int main(int argc, char** argv) {
                 std::error_code ec;
                 std::filesystem::create_directories(o.mtp_capture_dir, ec);
             }
+            if (use_mtp && !o.mtp_logits_dir.empty()) {
+                std::error_code ec;
+                std::filesystem::create_directories(o.mtp_logits_dir, ec);
+            }
             // Optional activation capture dump (--capture-dir DIR): selected layers/tags only.
             const std::string cap_layers_s = [] { const char* e = std::getenv("STRATA_CAPTURE_LAYERS"); return std::string(e ? e : "0"); }();
             const std::string cap_tags_s = [] { const char* e = std::getenv("STRATA_CAPTURE_TAGS"); return std::string(e ? e : "h_in,ple_post_orig,ple_post_inject,h_out,embed"); }();
@@ -1362,6 +1367,29 @@ int main(int argc, char** argv) {
                         std::ofstream mm(o.mtp_capture_dir + "/manifest.jsonl", std::ios::app);
                         mm << "{\"job\":\"" << id << "\",\"call\":" << mtp_call << ",\"chunk_start\":" << a
                            << ",\"rows\":" << n_m << ",\"width\":" << mtp_width << ",\"file\":\"" << mf << "\"}\n";
+                        if (!o.mtp_logits_dir.empty()) {
+                            // ORBIS-JEPA R42-A: MTP full-vocab logits for each MTP row + target full-vocab logits of this chunk.
+                            const int Vv = V;
+                            const std::string mlf = id + ".mtp.c" + std::to_string(mtp_call) + ".logits.f32";
+                            {
+                                std::ofstream ml(o.mtp_logits_dir + "/" + mlf, std::ios::binary);
+                                for (int i = 0; i < n_m; ++i) {
+                                    std::vector<float> row_lg;
+                                    if (!mtp.logits_to_host(i, row_lg, err)) { std::fprintf(stderr, "mtp logits: %s\n", err.c_str()); return 1; }
+                                    ml.write(reinterpret_cast<const char*>(row_lg.data()), static_cast<std::streamsize>(row_lg.size() * sizeof(float)));
+                                }
+                            }
+                            std::ofstream lm(o.mtp_logits_dir + "/manifest.jsonl", std::ios::app);
+                            lm << "{\"job\":\"" << id << "\",\"kind\":\"mtp\",\"chunk_start\":" << a << ",\"rows\":" << n_m
+                               << ",\"width\":" << Vv << ",\"file\":\"" << mlf << "\"}\n";
+                            if (nl > 0) {
+                                const std::string tlf = id + ".target.c" + std::to_string(mtp_call) + ".logits.f32";
+                                std::ofstream tl(o.mtp_logits_dir + "/" + tlf, std::ios::binary);
+                                tl.write(reinterpret_cast<const char*>(lg.data()), static_cast<std::streamsize>(static_cast<size_t>(nl) * Vv * sizeof(float)));
+                                lm << "{\"job\":\"" << id << "\",\"kind\":\"target\",\"chunk_start\":" << a << ",\"rows\":" << nl
+                                   << ",\"width\":" << Vv << ",\"file\":\"" << tlf << "\"}\n";
+                            }
+                        }
                         ++mtp_call;
                     }
                 }

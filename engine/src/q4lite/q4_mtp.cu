@@ -1145,6 +1145,20 @@ bool Q4Mtp::streams_to_host(std::vector<float>& out, int rows, std::string& err)
     return true;
 }
 
+bool Q4Mtp::logits_to_host(int row, std::vector<float>& out, std::string& err) {
+    Impl& I = *p_;
+    const Q4Cfg& c = I.c;
+    const int D = c.D, V = c.V, HD = c.hcD();
+    if (!I.Rm || !I.tgt || row < 0 || row >= I.last_n) { err = "MTP logits_to_host: row out of range"; return false; }
+    const float* Rrow = I.Rm + static_cast<size_t>(row) * static_cast<size_t>(HD);
+    hc_read(I.fhc, Rrow, 1, false, I.x);
+    L::fwht128(I.x, I.xlast, 1, D, I.s);
+    gemv_dense(I.tgt->head, I.xlast, 1, I.lg, V, I.s);
+    out.resize(static_cast<size_t>(V));
+    if (!cu_ok(cudaMemcpy(out.data(), I.lg, out.size() * sizeof(float), cudaMemcpyDeviceToHost), "MTP logits D2H", err)) return false;
+    return true;
+}
+
 // One drafter pass over n rows, launch-only (no host sync, capturable) except the attention call of mode 0.
 //   ids_dev  : device token ids of the n rows (the token at position p + 1 of row p)
 //   d_R      : device streams [n][hc*D] of the rows (may be Rsel: it is consumed before Rm is written)
