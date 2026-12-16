@@ -68,8 +68,10 @@ using namespace strata::q4lite;
 
 namespace {
 struct Opts {
-    std::string model, ple, ids_csv, ids_file, jobs, out, capture_dir, mtp, prompts, mtp_capture_dir, mtp_logits_dir, mtp_autorollout_dir;
+    std::string model, ple, ids_csv, ids_file, jobs, out, capture_dir, mtp, prompts, mtp_capture_dir, mtp_logits_dir, mtp_autorollout_dir, soft_feedback_dir;
 int mtp_autorollout_steps = 0;
+int soft_steps = 0, soft_topk = 8;
+float soft_temp = 1.0f;
     std::string adelic_solve;        // --adelic-solve FILE: A0 native certificate (no model/GPU)
     std::string causal_solve;        // --causal-solve FILE: native M2/A4 causal visible-prefix trace + A0 certificates
     std::string causal_projection;   // --causal-projection FILE: R29/R33 serve feature->adapter-coeff projection (rank features [mode], then features lines)
@@ -222,6 +224,10 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--mtp-logits-dir") o.mtp_logits_dir = next();   // ORBIS-JEPA R42-A: dump target + MTP full-vocab logits for jobs
         else if (a == "--mtp-autorollout-dir") o.mtp_autorollout_dir = next();   // ORBIS-JEPA R42-B/D: autonomous MTP rollout without teacher-forced future tokens
         else if (a == "--mtp-autorollout-steps") o.mtp_autorollout_steps = std::atoi(next());
+        else if (a == "--soft-feedback-dir") o.soft_feedback_dir = next();   // ORBIS-JEPA R42-C/R43: fixed untrained soft-token feedback z=E^T p
+        else if (a == "--soft-steps") o.soft_steps = std::atoi(next());
+        else if (a == "--soft-topk") o.soft_topk = std::atoi(next());
+        else if (a == "--soft-temp") o.soft_temp = static_cast<float>(std::atof(next()));
         else if (a == "--draft") o.draft_kind = next();
         else if (a == "--draft-model" || a == "--dflash2") o.dflash2 = next();
         else if (a == "--draft-vocab" || a == "--mtp-draft-vocab") o.draft_vocab = next();
@@ -1043,6 +1049,65 @@ int main(int argc, char** argv) {
         std::string ln;
         while (std::getline(pf, ln)) { std::vector<int> v = parse_ids(ln); if (!v.empty()) pl.push_back(std::move(v)); }
         return par_selftest(eng, pl, o.gen, o.max_tokens);
+    }
+    if (!o.soft_feedback_dir.empty()) {
+        // ORBIS-JEPA R42-C/R43: continuous soft-token feedback. Each step computes p = top-k softmax(logits / T),
+        // z_next = E^T p with the frozen embedding table, and feeds z_next through the existing set_embd_rows hook.
+        // The token id passed alongside is only the top-1 token (used by the token-keyed PLE/Engram gather); the main
+        // embedding is replaced by z_next. No training, no new weights, no learned projection.
+        if (o.ids_csv.empty()) { std::fprintf(stderr, "--soft-feedback-dir needs --ids <prompt ids>\n"); return 2; }
+        const std::vector<int> prompt = parse_ids(o.ids_csv);
+        const int P = static_cast<int>(prompt.size());
+        if (P < 1) { std::fprintf(stderr, "--soft-feedback: empty prompt\n"); return 2; }
+        if (P > eo.max_tokens) { std::fprintf(stderr, "--soft-feedback: prompt %d > max_tokens %d\n", P, eo.max_tokens); return 2; }
+        const int K = o.soft_steps > 0 ? o.soft_steps : 4;
+        std::error_code ec;
+        std::filesystem::create_directories(o.soft_feedback_dir, ec);
+        eng.reset();
+        std::vector<float> lg;
+        int cur = -1;
+        if (!eng.forward(prompt.data(), P, 1, &lg, err, &cur)) { std::fprintf(stderr, "soft prefill: %s\n", err.c_str()); return 1; }
+        std::ofstream man(o.soft_feedback_dir + "/manifest.jsonl", std::ios::trunc);
+        man << "{\"prompt_tokens\":" << P << ",\"steps\":" << K << ",\"topk\":" << o.soft_topk << ",\"temp\":" << o.soft_temp << "}\n";
+        man.flush();
+        std::vector<int> gen_tokens;
+        for (int stp = 0; stp < K; ++stp) {
+            char b[96];
+            std::snprintf(b, sizeof b, "/step%02d.input_logits.f32", stp);
+            { std::ofstream f(o.soft_feedback_dir + b, std::ios::binary); f.write(reinterpret_cast<const char*>(lg.data()), static_cast<std::streamsize>(lg.size() * sizeof(float))); }
+            std::vector<float> z;
+            std::vector<int> tids; std::vector<float> tw;
+            if (!eng.soft_embed_from_logits(lg.data(), o.soft_temp, o.soft_topk, z, err, &tids, &tw)) { std::fprintf(stderr, "soft embed: %s\n", err.c_str()); return 1; }
+            double zn = 0.0; for (float v : z) zn += static_cast<double>(v) * v;
+            std::snprintf(b, sizeof b, "/step%02d.soft_embed.f32", stp);
+            { std::ofstream f(o.soft_feedback_dir + b, std::ios::binary); f.write(reinterpret_cast<const char*>(z.data()), static_cast<std::streamsize>(z.size() * sizeof(float))); }
+            man << "{\"step\":" << stp << ",\"position\":" << (P + stp - 1) << ",\"logits_argmax\":" << cur << ",\"z_norm\":" << std::sqrt(zn) << ",\"top_ids\":[";
+            for (size_t i = 0; i < tids.size(); ++i) man << (i ? "," : "") << tids[i];
+            man << "],\"top_weights\":[";
+            for (size_t i = 0; i < tw.size(); ++i) man << (i ? "," : "") << tw[i];
+            man << "]}\n";
+            man.flush();
+            gen_tokens.push_back(cur);
+            // feed the continuous embedding z at the next position; the id is the top-1 token for the token-keyed PLE gather only.
+            int next_tok = -1;
+            const float* rows[1] = { z.data() };
+            eng.set_embd_rows(rows);
+            if (!eng.forward(&cur, 1, 1, &lg, err, &next_tok)) { std::fprintf(stderr, "soft forward step %d: %s\n", stp, err.c_str()); return 1; }
+            cur = next_tok;
+        }
+        // save final logits (after K soft steps) and generated token sequence
+        {
+            std::ofstream f(o.soft_feedback_dir + "/step_final.logits.f32", std::ios::binary);
+            f.write(reinterpret_cast<const char*>(lg.data()), static_cast<std::streamsize>(lg.size() * sizeof(float)));
+        }
+        gen_tokens.push_back(cur);
+        man << "{\"summary\":true,\"generated_tokens\":[";
+        for (size_t i = 0; i < gen_tokens.size(); ++i) man << (i ? "," : "") << gen_tokens[i];
+        man << "]}\n";
+        std::printf("soft_feedback prompt=%d K=%d tok=", P, K);
+        for (size_t i = 0; i < gen_tokens.size(); ++i) std::printf("%s%d", i ? "," : "", gen_tokens[i]);
+        std::printf("\n");
+        return 0;
     }
     if (use_mtp && !o.mtp_autorollout_dir.empty()) {
         // ORBIS-JEPA R42-B/D: autonomous MTP chain. Only the target prompt is given; the first MTP input token is the

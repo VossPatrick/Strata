@@ -85,6 +85,10 @@ public:
     bool mm_enabled() const;
     bool set_mm_positions(const int32_t* host_tab3, int cells, std::string& err);
     void set_embd_rows(const float* const* rows);
+    // ORBIS-JEPA R42-C/R43: fixed, untrained soft-token embedding z = E^T p (top-k renormalised softmax of logits / temperature).
+    // Returns z in the true input-embedding domain (same domain accepted by set_embd_rows); no weights are trained.
+    bool soft_embed_from_logits(const float* logits, float temperature, int top_k, std::vector<float>& z_out, std::string& err,
+                                std::vector<int>* top_ids = nullptr, std::vector<float>* top_weights = nullptr);
     // the owner's Loop (opt.loop_passes >= 2): true = the next forward() calls run the stock single pass (--serve: a request with loop_passes=1).  Change it only on an empty context (reset()).
     void set_loop_bypass(bool b);
     bool set_engram_adapter_coeff(const std::vector<float>& coeff, std::string& err);

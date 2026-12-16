@@ -1,5 +1,9 @@
 // src/q4lite/q4_engine.cu - see q4_engine.hpp
 #include "q4_engine.hpp"
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <queue>
 #include "q4_engram.hpp"
 #include "q4_arch_switches.hpp"
 #include "q4_hc_bf16_prefill.cuh"
@@ -1057,6 +1061,65 @@ bool Q4Engine::set_mm_positions(const int32_t* tab, int cells, std::string& err)
 }
 
 void Q4Engine::set_embd_rows(const float* const* rows) { if (p_) p_->embd_rows = rows; }
+
+bool Q4Engine::soft_embed_from_logits(const float* logits, float temperature, int top_k, std::vector<float>& z_out, std::string& err,
+                                      std::vector<int>* top_ids, std::vector<float>* top_weights) {
+    if (!p_ || !m_ || !logits) { err = "soft_embed: engine not initialised"; return false; }
+    Impl& I = *p_;
+    const int V = m_->cfg.V, D = m_->cfg.D, M = opt.max_tokens;
+    if (top_k < 1) { err = "soft_embed: top_k must be >= 1"; return false; }
+    const int k = std::min(std::min(top_k, V), M);
+    const float T = temperature > 0.0f ? temperature : 1.0f;
+    using P = std::pair<float, int>;
+    std::priority_queue<P, std::vector<P>, std::greater<P>> heap;
+    for (int t = 0; t < V; ++t) {
+        const float v = logits[t] / T;
+        if (!std::isfinite(v)) continue;
+        if (static_cast<int>(heap.size()) < k) heap.push(P(v, t));
+        else if (v > heap.top().first) { heap.pop(); heap.push(P(v, t)); }
+    }
+    if (heap.empty()) { err = "soft_embed: no finite logits"; return false; }
+    std::vector<P> top;
+    top.reserve(heap.size());
+    while (!heap.empty()) { top.push_back(heap.top()); heap.pop(); }
+    std::sort(top.begin(), top.end(), [](const P& a, const P& b) { return a.first > b.first; });
+    const int kk = static_cast<int>(top.size());
+    std::vector<float> ids_host(kk), w_host(kk);
+    const float mx = top[0].first;
+    double sum = 0.0;
+    for (int i = 0; i < kk; ++i) { const double e = std::exp(static_cast<double>(top[i].first - mx)); w_host[i] = static_cast<float>(e); sum += e; }
+    if (sum <= 0.0) { err = "soft_embed: softmax sum zero"; return false; }
+    for (int i = 0; i < kk; ++i) { w_host[i] = static_cast<float>(w_host[i] / sum); ids_host[i] = top[i].second; }
+    std::vector<int> ids_i(kk);
+    for (int i = 0; i < kk; ++i) ids_i[i] = top[i].second;
+    // obtain true-domain embedding rows (same as the first layer input after FWHT-128)
+    if (m_->embed.p) {
+        if (!cu_ok(cudaMemcpyAsync(I.d_ids, ids_i.data(), static_cast<size_t>(kk) * sizeof(int), cudaMemcpyHostToDevice, I.s), "soft_embed ids H2D", err)) return false;
+        L::embed_s8k(m_->embed.p, D, I.d_ids, kk, I.x, I.s);
+        L::fwht128(I.x, I.xr, kk, D, I.s);
+        if (!cu_ok(cudaStreamSynchronize(I.s), "soft_embed sync", err)) return false;
+        std::vector<float> rows(static_cast<size_t>(kk) * D);
+        if (!cu_ok(cudaMemcpy(rows.data(), I.xr, rows.size() * sizeof(float), cudaMemcpyDeviceToHost), "soft_embed rows D2H", err)) return false;
+        z_out.assign(D, 0.0f);
+        for (int i = 0; i < kk; ++i) for (int d = 0; d < D; ++d) z_out[d] += w_host[i] * rows[static_cast<size_t>(i) * D + d];
+    } else if (m_->h_embed && I.d_embrows && I.h_embstage && I.d_iota) {
+        for (int i = 0; i < kk; ++i)
+            std::memcpy(I.h_embstage + static_cast<size_t>(i) * I.embrow_bytes, m_->h_embed + static_cast<size_t>(ids_i[i]) * I.embrow_bytes, I.embrow_bytes);
+        if (!cu_ok(cudaMemcpyAsync(I.d_embrows, I.h_embstage, static_cast<size_t>(kk) * I.embrow_bytes, cudaMemcpyHostToDevice, I.s), "soft_embed rows H2D", err)) return false;
+        L::embed_s8k(I.d_embrows, D, I.d_iota, kk, I.x, I.s);
+        L::fwht128(I.x, I.xr, kk, D, I.s);
+        if (!cu_ok(cudaStreamSynchronize(I.s), "soft_embed sync", err)) return false;
+        std::vector<float> rows(static_cast<size_t>(kk) * D);
+        if (!cu_ok(cudaMemcpy(rows.data(), I.xr, rows.size() * sizeof(float), cudaMemcpyDeviceToHost), "soft_embed rows D2H", err)) return false;
+        z_out.assign(D, 0.0f);
+        for (int i = 0; i < kk; ++i) for (int d = 0; d < D; ++d) z_out[d] += w_host[i] * rows[static_cast<size_t>(i) * D + d];
+    } else {
+        err = "soft_embed: no usable embedding table"; return false;
+    }
+    if (top_ids) *top_ids = ids_i;
+    if (top_weights) *top_weights = w_host;
+    return true;
+}
 
 void Q4Engine::hint_next(const int* ids, int n) {
     if (!p_) return;
