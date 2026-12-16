@@ -187,6 +187,12 @@ bool parse_args(int argc, char** argv, Opts& o) {
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> const char* { return i + 1 < argc ? argv[++i] : ""; };
+        // ORBIS-JEPA R51 supplement: separate early checks keep the main option chain depth unchanged (MSVC C1061).
+        if (a == "--navigate-gamma-file") { o.navigate_gamma_file = next(); continue; }
+        if (a == "--navigate-gen") { o.navigate_gen = std::atoi(next()); continue; }
+        if (a == "--navigate-lambda") { o.navigate_lambda = static_cast<float>(std::atof(next())); continue; }
+        if (a == "--navigate-goal") { o.navigate_goal = next(); continue; }
+        if (a == "--navigate-out") { o.navigate_out = next(); continue; }
         if (a == "--model" || a == "--native") o.model = next();
         else if (a == "--ple-gguf") o.ple = next();
         else if (a == "--serve") o.serve = true;
@@ -234,11 +240,6 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--mtp-prehead-dir") o.mtp_prehead_dir = next(); // ORBIS-JEPA R51: dump MTP pre-head state (D floats after final mixer, before fwht/head)
         else if (a == "--mtp-autorollout-dir") o.mtp_autorollout_dir = next();   // ORBIS-JEPA R42-B/D: autonomous MTP rollout without teacher-forced future tokens
         else if (a == "--mtp-autorollout-steps") o.mtp_autorollout_steps = std::atoi(next());
-        else if (a == "--navigate-gamma-file") o.navigate_gamma_file = next();
-        else if (a == "--navigate-gen") o.navigate_gen = std::atoi(next());
-        else if (a == "--navigate-lambda") o.navigate_lambda = static_cast<float>(std::atof(next()));
-        else if (a == "--navigate-goal") o.navigate_goal = next();
-        else if (a == "--navigate-out") o.navigate_out = next();
         else if (a == "--soft-feedback-dir") o.soft_feedback_dir = next();   // ORBIS-JEPA R42-C/R43: fixed untrained soft-token feedback z=E^T p
         else if (a == "--soft-steps") { o.soft_steps = std::atoi(next()); o.soft_steps_set = true; }
         else if (a == "--soft-topk") o.soft_topk = std::atoi(next());
