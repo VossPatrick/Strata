@@ -1155,6 +1155,7 @@ bool Q4Mtp::logits_to_host(int row, std::vector<float>& out, std::string& err) {
     I.hc_read(I.fhc, Rrow, 1, false, I.x);
     L::fwht128(I.x, I.xlast, 1, D, I.s);
     gemv_dense(I.tgt->head, I.xlast, 1, I.lg, V, I.s);
+    if (!cu_ok(cudaStreamSynchronize(I.s), "MTP logits sync", err)) return false;
     out.resize(static_cast<size_t>(V));
     if (!cu_ok(cudaMemcpy(out.data(), I.lg, out.size() * sizeof(float), cudaMemcpyDeviceToHost), "MTP logits D2H", err)) return false;
     return true;
