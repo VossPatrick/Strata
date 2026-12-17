@@ -41,13 +41,14 @@ struct EngineOptions {
     float latent_alpha = 1.0f;   // ORBIS-JEPA R49: bounded re-entry x_alpha = x + alpha*(y-x) before extra pass (1=existing carry, 0=core re-run from entrance)
     int latent_ranges_n = 0;     // ORBIS-JEPA R48: optional disjoint extra-pass layer ranges (pairs [start,end)); empty = single [loop_core_start,loop_core_end)
     int latent_ranges[8][2] = {{0, 0}};
-    int inter_n = 0;             // ORBIS-JEPA R66 follow-up: component-level causal interventions (comma list, up to 4)
+    int inter_n = 0;             // ORBIS-JEPA R66 follow-up: component-level causal interventions (comma list, up to 16)
     bool inter_active = true;    // ORBIS-JEPA R71: runtime toggle for the intervention set (branch probe A0 vs GEN)
-    int inter_layer[4] = {-1, -1, -1, -1};   // target layer (-1 = off)
-    int inter_tag[4] = {0, 0, 0, 0};         // 1 = mixer_y (Attention/GDN output), 2 = moe_y (MLP/MoE output), 3 = h_out (residual after layer)
-    int inter_mode[4] = {0, 0, 0, 0};        // 1 = zero, 2 = norm-matched random (seed), 3 = sign flip, 4 = half scale
-    int inter_pass[4] = {-1, -1, -1, -1};    // -1 = every pass, 0/1 = only that pass
-    unsigned int inter_seed[4] = {0, 0, 0, 0};
+    float inter_scale = 1.0f;    // ORBIS-JEPA R72: dose scale for damp<P> interventions (alpha, bounded 0..2)
+    int inter_layer[16] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};   // target layer (-1 = off)
+    int inter_tag[16] = {0};     // 1 = mixer_y (Attention/GDN output), 2 = moe_y (MLP/MoE output), 3 = h_out (residual after layer)
+    int inter_mode[16] = {0};    // 1 = zero, 2 = norm-matched random (seed), 3 = sign flip, 4 = half scale, >=100 = damp (1-P/100)
+    int inter_pass[16] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};   // -1 = every pass, 0/1 = only that pass
+    unsigned int inter_seed[16] = {0};
     std::string loop_file;       // Qwen4-35B-A3B-Loop.safetensors
     std::string loop_coda = "universal";   // coda LoRA set: "compact" for the Compact tier, "universal" for Balanced / Ultra
     int loop_core_start = 12, loop_core_end = 28;   // set from the file when it is loaded (the mixers' extra state slots follow it)
@@ -114,6 +115,7 @@ public:
     // probe_commit(n_keep) commits the LAST probe_run's state (up to n_keep tokens) via rollback/commit.
     void set_latent_active(bool on);
 void set_intervene_active(bool on);   // ORBIS-JEPA R71: enable/disable the --intervene set at runtime
+void set_intervene_scale(float s);    // ORBIS-JEPA R72: dose scale for damp<P> (alpha in 0..2)
     void set_latent_alpha(float a);
     void set_latent_range(int start, int end);
     bool probe_begin(std::string& err);

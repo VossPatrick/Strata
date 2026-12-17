@@ -720,7 +720,7 @@ int main(int argc, char** argv) {
     eo.profile = o.profile || std::getenv("STRATA_Q4_PROFILE") != nullptr;
     if (!o.intervene_spec.empty()) {   // ORBIS-JEPA R66 follow-up: comma list of TAG:LAYER:MODE:SEED[:PASS] (up to 4)
         size_t pos = 0;
-        while (pos <= o.intervene_spec.size() && eo.inter_n < 4) {
+        while (pos <= o.intervene_spec.size() && eo.inter_n < 16) {
             const size_t comma = o.intervene_spec.find(',', pos);
             const std::string part = o.intervene_spec.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
             if (part.empty()) break;
@@ -1385,9 +1385,11 @@ int main(int argc, char** argv) {
                 if (!eng.last_prehead(zpre, err)) { std::fprintf(stderr, "r70 prehead pre: %s\n", err.c_str()); return 1; }
                 std::vector<int> tokens; tokens.push_back(cur);
                 std::vector<int> chosen, tok0, tok1;
-                std::vector<double> e0v, e1v, c0v, c1v;
+                std::vector<double> e0v, e1v, c0v, c1v, align_v;
+                std::vector<float> alpha_v;
                 int prev = cur;
                 std::vector<float> zprev = zpre;
+                std::vector<float> prev_d;   // R72: previous step's causal displacement (shuffled-direction control)
                 for (int step = 1; step < NG; ++step) {
                     if (tokens.back() == 248046 || tokens.back() == 248044) break;
                     if (md == "r70_plain") {
@@ -1405,18 +1407,19 @@ int main(int argc, char** argv) {
                     std::vector<float> zmtp;
                     if (!mtp.prehead_to_host(mtp.last_n() - 1, zmtp, err)) { std::fprintf(stderr, "r70 mtp prehead: %s\n", err.c_str()); return 1; }
                     std::vector<float> goal(zpre.size());
-                    if (md == "r70_min_energy" || md == "r70_always_gen" || md == "r70_always_a0" || md == "r70_offzero") {
+                    if (md == "r70_min_energy" || md == "r70_always_gen" || md == "r70_always_a0" || md == "r70_offzero" ||
+                        md == "r70_dose_avg" || md == "r70_dose_shuffled") {
                         for (size_t i = 0; i < goal.size(); ++i) goal[i] = 0.5f * (zmtp[i] + zpre[i]);
-                    } else if (md == "r70_persistence") {
+                    } else if (md == "r70_persistence" || md == "r70_dose_persistence") {
                         goal = zpre;
-                    } else if (md == "r70_extrapolation") {
+                    } else if (md == "r70_extrapolation" || md == "r70_dose_extrapolation") {
                         for (size_t i = 0; i < goal.size(); ++i) goal[i] = 2.0f * zpre[i] - zprev[i];
                     } else if (md == "r70_wrongctx") {
                         const std::vector<float>& cw = prev_zpre_r70.empty() ? zpre : prev_zpre_r70;
                         for (size_t i = 0; i < goal.size(); ++i) goal[i] = 0.5f * (zmtp[i] + cw[i]);
-                    } else if (md == "r70_zero") {
+                    } else if (md == "r70_zero" || md == "r70_dose_zero") {
                         for (size_t i = 0; i < goal.size(); ++i) goal[i] = 0.0f;
-                    } else if (md == "r70_random") {
+                    } else if (md == "r70_random" || md == "r70_dose_random") {
                         double nrm = 0.0;
                         for (float v : zpre) nrm += static_cast<double>(v) * v;
                         nrm = std::sqrt(nrm);
@@ -1445,15 +1448,38 @@ int main(int argc, char** argv) {
                     double e0 = 0.0, e1 = 0.0, c0 = 0.0, c1 = 0.0;
                     r70_metrics(z0, goal, e0, c0); r70_metrics(z1, goal, e1, c1);
                     int ch = 0;
+                    float alpha = 1.0f;
+                    double align_cos = 0.0;
                     if (md == "r70_always_gen") ch = 1;
                     else if (md == "r70_always_a0") ch = 0;   // forced A0 branch (rollback parity control)
+                    else if (md.rfind("r70_dose_", 0) == 0) {
+                        // ORBIS-JEPA R72: causal-response-aligned closed-form dose. d = z_GEN - z_A0 is the
+                        // causal displacement of the R67 damping direction; r = goal - z_A0 the PREDICT residual.
+                        // alpha = clip(d.r / ||d||^2, 0, 2) minimises ||z_A0 + alpha*d - goal||^2 along that line.
+                        std::vector<float> dvec(z0.size());
+                        for (size_t i = 0; i < z0.size(); ++i) dvec[i] = z1[i] - z0[i];
+                        const std::vector<float>& du = (md == "r70_dose_shuffled") ? prev_d : dvec;
+                        double dd = 0.0, dr = 0.0, nd = 0.0, nr = 0.0;
+                        for (size_t i = 0; i < z0.size(); ++i) {
+                            const double dv = static_cast<double>(du[i]);
+                            const double rv = static_cast<double>(goal[i]) - static_cast<double>(z0[i]);
+                            dd += dv * dv; dr += dv * rv; nd += dv * dv; nr += rv * rv;
+                        }
+                        align_cos = dr / std::max(1e-12, std::sqrt(nd * nr));
+                        if (dd > 1e-12 && dr > 0.0) { double a = dr / dd; if (a > 2.0) a = 2.0; alpha = static_cast<float>(a); }
+                        else alpha = 0.0f;
+                        ch = (alpha > 0.05f) ? 1 : 0;   // A0 fallback when the causal step is negligible/unhelpful
+                        prev_d = dvec;
+                    }
                     else ch = (e1 < e0 - 1e-12) ? 1 : 0;   // min energy, tie -> A0 fallback
                     int tc = -1;
                     std::vector<float> zc;
                     if (ch == 1) {
                         eng.set_latent_active(false);
                         eng.set_intervene_active(true);
+                        eng.set_intervene_scale(alpha);
                         if (!eng.probe_run(&prev, 1, &tc, err)) { std::fprintf(stderr, "r70 probe chosen GEN: %s\n", err.c_str()); return 1; }
+                        eng.set_intervene_scale(1.0f);
                     } else {
                         eng.set_latent_active(false);
                         eng.set_intervene_active(false);
@@ -1463,6 +1489,7 @@ int main(int argc, char** argv) {
                     if (!eng.probe_commit(1, err)) { std::fprintf(stderr, "r70 probe commit: %s\n", err.c_str()); return 1; }
                     chosen.push_back(ch); tok0.push_back(t0); tok1.push_back(t1);
                     e0v.push_back(e0); e1v.push_back(e1); c0v.push_back(c0); c1v.push_back(c1);
+                    alpha_v.push_back(alpha); align_v.push_back(align_cos);
                     prev = tc; zprev = zpre; zpre = zc; tokens.push_back(tc);
                     if (tc == 248046 || tc == 248044) break;
                     if (!mtp.step(eng.streams_dev(), &tc, 1, P + step - 1, nullptr, err)) { std::fprintf(stderr, "r70 mtp step: %s\n", err.c_str()); return 1; }
@@ -1478,6 +1505,8 @@ int main(int argc, char** argv) {
                 os << "],\"energies_gen\":["; for (size_t i = 0; i < e1v.size(); ++i) os << (i ? "," : "") << e1v[i];
                 os << "],\"cosines_a0\":["; for (size_t i = 0; i < c0v.size(); ++i) os << (i ? "," : "") << c0v[i];
                 os << "],\"cosines_gen\":["; for (size_t i = 0; i < c1v.size(); ++i) os << (i ? "," : "") << c1v[i];
+                os << "],\"alpha\":["; for (size_t i = 0; i < alpha_v.size(); ++i) os << (i ? "," : "") << alpha_v[i];
+                os << "],\"align\":["; for (size_t i = 0; i < align_v.size(); ++i) os << (i ? "," : "") << align_v[i];
                 os << "]}\n";
                 os.flush();
             }
