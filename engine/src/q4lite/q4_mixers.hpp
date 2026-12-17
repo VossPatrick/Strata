@@ -29,6 +29,10 @@ public:
     // speculative verify support (MTP): state after the first n_keep of the last forward()'s N tokens (positions pos0 .. pos0 + n_keep - 1)
     virtual void checkpoint() {}                                    // snapshot of the state before a verify batch
     virtual void abandon_window() {}                                 // ORBIS-JEPA R53: drop pending verify outputs without committing (state untouched)
+    // ORBIS-JEPA R57: full-state snapshot/restore (arena + host position counters); requires the non-elastic layout (no KvElastic / radix arena)
+    virtual size_t snapshot_bytes() const { return 0; }
+    virtual bool snapshot_to_host(void* dst, std::string& err) { (void)dst; err = "snapshot_to_host: not supported"; return false; }
+    virtual bool snapshot_from_host(const void* src, std::string& err) { (void)src; err = "snapshot_from_host: not supported"; return false; }
     virtual bool rollback(int pos0, int n_keep, std::string&) { (void)pos0; (void)n_keep; return false; }
     virtual bool rollback_on_stream(int pos0, int n_keep, cudaStream_t s, std::string& err) { (void)s; return rollback(pos0, n_keep, err); }
     virtual size_t state_bytes() const { return 0; }

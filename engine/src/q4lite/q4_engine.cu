@@ -1124,6 +1124,53 @@ bool Q4Engine::probe_commit(int n_keep, std::string& err) {
     I.probe_open = false;
     return true;
 }
+
+bool Q4Engine::snapshot_state(std::vector<uint8_t>& out, std::string& err) {
+    if (!p_ || !m_ || !p_->mix) { err = "snapshot_state: engine not initialized"; return false; }
+    Impl& I = *p_;
+    if (I.probe_open || I.spec_open) { err = "snapshot_state: a probe/spec window is open"; return false; }
+    if (I.mix->snapshot_bytes() == 0) { err = "snapshot_state: mixers do not support snapshots"; return false; }
+    const Q4Cfg& c = m_->cfg;
+    const size_t mix_b = I.mix->snapshot_bytes();
+    const size_t hist_bytes = I.ple_hist ? sizeof(float) * static_cast<size_t>(c.hcD()) * (c.ple_conv_k - 1) * c.ngram : 0;
+    out.resize(sizeof(int) * 3 + mix_b + hist_bytes);
+    uint8_t* dst = out.data();
+    int hdr[3] = {pos_, I.ple_ctx[0], I.ple_ctx[1]};
+    std::memcpy(dst, hdr, sizeof(hdr));
+    dst += sizeof(hdr);
+    if (!I.mix->snapshot_to_host(dst, err)) return false;
+    dst += mix_b;
+    if (hist_bytes) {
+        if (cudaMemcpy(dst, I.ple_hist, hist_bytes, cudaMemcpyDeviceToHost) != cudaSuccess) { err = "snapshot_state: PLE history D2H failed"; return false; }
+    }
+    return true;
+}
+
+bool Q4Engine::restore_state(const std::vector<uint8_t>& in, std::string& err) {
+    if (!p_ || !m_ || !p_->mix) { err = "restore_state: engine not initialized"; return false; }
+    Impl& I = *p_;
+    if (I.probe_open || I.spec_open) { err = "restore_state: a probe/spec window is open"; return false; }
+    const Q4Cfg& c = m_->cfg;
+    const size_t mix_b = I.mix->snapshot_bytes();
+    const size_t hist_bytes = I.ple_hist ? sizeof(float) * static_cast<size_t>(c.hcD()) * (c.ple_conv_k - 1) * c.ngram : 0;
+    if (mix_b == 0 || in.size() < sizeof(int) * 3 + mix_b + hist_bytes) { err = "restore_state: buffer too small / unsupported layout"; return false; }
+    const uint8_t* src = in.data();
+    int hdr[3];
+    std::memcpy(hdr, src, sizeof(hdr));
+    src += sizeof(hdr);
+    if (!I.mix->snapshot_from_host(src, err)) return false;
+    src += mix_b;
+    if (hist_bytes) {
+        if (cudaMemcpy(I.ple_hist, src, hist_bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "restore_state: PLE history H2D failed"; return false; }
+    }
+    pos_ = hdr[0];
+    I.ple_ctx[0] = hdr[1];
+    I.ple_ctx[1] = hdr[2];
+    I.gdn_pos_dirty = false;
+    I.pre_valid = false;
+    I.hint.clear();
+    return true;
+}
 bool Q4Engine::set_engram_adapter_coeff(const std::vector<float>& coeff, std::string& err) {
     if (!p_ || !p_->engram) { err = "engram extension not loaded"; return false; }
     return p_->engram->set_adapter_coeff(coeff, err);
@@ -3266,6 +3313,9 @@ bool Q4Engine::spec_commit_dev(std::string& err) {
     }
     return cu_ok(cudaGraphLaunch(I.gcomS[N], s), "commit graph launch", err);
 }
+
+int Q4Engine::cfg_D() const { return m_ ? m_->cfg.D : 0; }
+int Q4Engine::cfg_hc() const { return m_ ? m_->cfg.hc : 0; }
 
 const float* Q4Engine::logits_dev() const { return p_->lg; }
 int* Q4Engine::keep_dev() { return p_->d_keep; }

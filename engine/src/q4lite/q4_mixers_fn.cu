@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <condition_variable>
 #include <cstdio>
+#include <cstring>
 #include <functional>
 #include <mutex>
 #include <thread>
@@ -1022,6 +1023,38 @@ public:
             attn_[il].pending = false; attn_[il].vb.n = 0;
             pending_n_[il] = 0;
         }
+    }
+
+    // ORBIS-JEPA R57: full-state snapshot/restore of the mixer state arena + host position counters.
+    // Only valid for the non-elastic layout (ke_ == nullptr and no radix arena), where every persistent
+    // mixer state lives in the contiguous arena_ block.
+    size_t snapshot_bytes() const override { return arena_bytes_ + pos_.size() * sizeof(int); }
+
+    bool snapshot_to_host(void* dst, std::string& err) override {
+        if (ke_ || radix_arena_.active()) { err = "snapshot requires --elastic off (no KvElastic / radix arena)"; return false; }
+        if (verify_mode_) { err = "snapshot not allowed while a verify window is open"; return false; }
+        if (!dst) { err = "snapshot: null buffer"; return false; }
+        for (int il = 0; il < nl_ * T_; ++il) if (gdn_[il].pending || attn_[il].pending) { err = "snapshot: pending verify window"; return false; }
+        if (cudaDeviceSynchronize() != cudaSuccess) { err = "snapshot: device sync failed"; return false; }
+        if (arena_bytes_ && cudaMemcpy(dst, arena_, arena_bytes_, cudaMemcpyDeviceToHost) != cudaSuccess) { err = "snapshot: arena D2H failed"; return false; }
+        std::memcpy(static_cast<uint8_t*>(dst) + arena_bytes_, pos_.data(), pos_.size() * sizeof(int));
+        return true;
+    }
+
+    bool snapshot_from_host(const void* src, std::string& err) override {
+        if (ke_ || radix_arena_.active()) { err = "snapshot requires --elastic off (no KvElastic / radix arena)"; return false; }
+        if (!src) { err = "snapshot: null buffer"; return false; }
+        if (cudaDeviceSynchronize() != cudaSuccess) { err = "restore: device sync failed"; return false; }
+        if (arena_bytes_ && cudaMemcpy(arena_, src, arena_bytes_, cudaMemcpyHostToDevice) != cudaSuccess) { err = "restore: arena H2D failed"; return false; }
+        std::memcpy(pos_.data(), static_cast<const uint8_t*>(src) + arena_bytes_, pos_.size() * sizeof(int));
+        for (int il = 0; il < nl_ * T_; ++il) {
+            gdn_[il].pending = false; gdn_[il].vb.n = 0;
+            attn_[il].pending = false; attn_[il].vb.n = 0;
+            pending_n_[il] = 0;
+        }
+        verify_mode_ = false; pass_ = 0;
+        if (cudaDeviceSynchronize() != cudaSuccess) { err = "restore: device sync failed (H2D)"; return false; }
+        return true;
     }
 
     bool rollback(int pos0, int n_keep, std::string& err) override {

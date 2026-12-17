@@ -77,6 +77,8 @@ float navigate_lambda = 0.5f;
 float navigate_energy_min = -1e30f, navigate_energy_max = 1e30f;   // apply candidate correction only if energy in [min,max]; else abstain/raw A0 token
 std::string navigate_path_file, navigate_path_out, navigate_path_mode = "min_energy";   // ORBIS-JEPA R53: multi-branch latent-core probe with snapshot/rollback
 float navigate_path_alpha_low = 0.25f, navigate_path_alpha_high = 1.0f;
+std::string guarded_file, guarded_out, guarded_mode = "higher";   // ORBIS-JEPA R57: fulfilled multi-token snapshot/restore guarded early-prefix mode
+int guarded_gen = 512, guarded_prefix = 256;
 int soft_steps = 0, soft_topk = 8;
 bool soft_steps_set = false;   // ORBIS-JEPA R47: --soft-steps 0 is a true zero-step control (do not default to 4)
 float soft_temp = 1.0f;
@@ -203,6 +205,11 @@ bool parse_args(int argc, char** argv, Opts& o) {
         if (a == "--navigate-path-mode") { o.navigate_path_mode = next(); continue; }
         if (a == "--navigate-path-alpha-low") { o.navigate_path_alpha_low = static_cast<float>(std::atof(next())); continue; }
         if (a == "--navigate-path-alpha-high") { o.navigate_path_alpha_high = static_cast<float>(std::atof(next())); continue; }
+        if (a == "--guarded-file") { o.guarded_file = next(); continue; }
+        if (a == "--guarded-out") { o.guarded_out = next(); continue; }
+        if (a == "--guarded-mode") { o.guarded_mode = next(); continue; }
+        if (a == "--guarded-gen") { o.guarded_gen = std::atoi(next()); continue; }
+        if (a == "--guarded-prefix") { o.guarded_prefix = std::atoi(next()); continue; }
         if (a == "--model" || a == "--native") o.model = next();
         else if (a == "--ple-gguf") o.ple = next();
         else if (a == "--serve") o.serve = true;
@@ -1112,6 +1119,173 @@ int main(int argc, char** argv) {
         std::string ln;
         while (std::getline(pf, ln)) { std::vector<int> v = parse_ids(ln); if (!v.empty()) pl.push_back(std::move(v)); }
         return par_selftest(eng, pl, o.gen, o.max_tokens);
+    }
+    if (!o.guarded_file.empty()) {
+        // ORBIS-JEPA R57: full-state snapshot/restore guarded early-prefix mode (requires --elastic off and
+        // --latent-core-steps 2). Two arms (A=[8,12) alpha .25, B=[20,24) alpha 1.0) generate a K-token prefix;
+        // training-free layer-39 block geometry score per prefix; the winning arm is restored from its full-state
+        // snapshot and continued token-by-token (bit-exact). Modes: higher, lower, alwaysA, alwaysB, selfcheck.
+        if (!eo.latent_core) { std::fprintf(stderr, "--guarded-file needs --latent-core-steps >= 2\n"); return 2; }
+        const int NG = std::max(1, o.guarded_gen);
+        const int K = std::min(std::max(1, o.guarded_prefix), NG);
+        const int D = eng.cfg_D(), hc = eng.cfg_hc();
+        if (D <= 0 || hc <= 0) { std::fprintf(stderr, "guarded: unknown model D/hc\n"); return 1; }
+        const size_t HD = static_cast<size_t>(D) * static_cast<size_t>(hc);
+        std::vector<std::vector<int>> plist;
+        {
+            std::ifstream pf(o.guarded_file);
+            if (!pf) { std::fprintf(stderr, "cannot read %s\n", o.guarded_file.c_str()); return 1; }
+            std::string line;
+            while (std::getline(pf, line)) { std::vector<int> v = parse_ids(line); if (!v.empty()) plist.push_back(std::move(v)); }
+        }
+        std::ofstream rout;
+        if (!o.guarded_out.empty()) { rout.open(o.guarded_out, std::ios::trunc); if (!rout) { std::fprintf(stderr, "cannot write %s\n", o.guarded_out.c_str()); return 1; } }
+        struct GR { std::vector<int> tokens; std::vector<uint8_t> snap; double score = -1e30; bool finished = false; };
+        auto accumulate = [&](const float* base, int rows, std::vector<double>& sum, long long& cnt) {
+            for (int r = 0; r < rows; ++r) {
+                const float* row = base + static_cast<size_t>(r) * HD;
+                for (int d = 0; d < D; ++d) {
+                    double s = 0.0;
+                    for (int h = 0; h < hc; ++h) s += row[static_cast<size_t>(h) * D + d];
+                    sum[d] += s / hc;
+                }
+            }
+            cnt += rows;
+        };
+        auto geom_score = [&](const std::vector<double>& psum, long long pcnt, const std::vector<double>& fsum, long long fcnt) -> double {
+            if (pcnt <= 0 || fcnt <= 0) return -1e30;
+            double na = 0.0, nb = 0.0, dot = 0.0;
+            for (int d = 0; d < D; ++d) {
+                const double p = psum[d] / pcnt, f = fsum[d] / fcnt, df = f - p;
+                dot += df * p; na += df * df; nb += p * p;
+            }
+            return dot / std::max(1e-12, std::sqrt(na * nb));
+        };
+        auto prefill_prompt = [&](const std::vector<int>& prompt, int rs, int re, float alpha, int& cur) -> bool {
+            eng.reset();
+            eng.set_latent_active(true);
+            eng.set_latent_range(rs, re);
+            eng.set_latent_alpha(alpha);
+            const int P = static_cast<int>(prompt.size());
+            int done = 0;
+            while (done < P) {
+                const int n = std::min(eo.max_tokens, P - done);
+                const bool last = (done + n == P);
+                if (!eng.forward(prompt.data() + done, n, last ? 1 : 0, nullptr, err, last ? &cur : nullptr)) { std::fprintf(stderr, "guarded prefill: %s\n", err.c_str()); return false; }
+                done += n;
+            }
+            return true;
+        };
+        auto run_prefix = [&](int rs, int re, float alpha, const std::vector<int>& prompt, GR& out) -> bool {
+            eng.reset();
+            eng.set_latent_active(true);
+            eng.set_latent_range(rs, re);
+            eng.set_latent_alpha(alpha);
+            const int P = static_cast<int>(prompt.size());
+            std::vector<double> psum(static_cast<size_t>(D), 0.0), fsum(static_cast<size_t>(D), 0.0);
+            long long pcnt = 0, fcnt = 0;
+            int cur = -1, done = 0;
+            while (done < P) {
+                const int n = std::min(eo.max_tokens, P - done);
+                const bool last = (done + n == P);
+                if (!eng.forward(prompt.data() + done, n, last ? 1 : 0, nullptr, err, last ? &cur : nullptr)) { std::fprintf(stderr, "guarded prefill: %s\n", err.c_str()); return false; }
+                std::vector<float> st;
+                if (!eng.last_streams(st, n, err)) { std::fprintf(stderr, "guarded streams: %s\n", err.c_str()); return false; }
+                accumulate(st.data(), n, psum, pcnt);
+                if (last) accumulate(st.data() + static_cast<size_t>(n - 1) * HD, 1, fsum, fcnt);
+                done += n;
+            }
+            out.tokens.clear(); out.tokens.push_back(cur);
+            bool stop = (cur == 248046 || cur == 248044);
+            for (int i = 1; i < K && !stop; ++i) {
+                int nxt = -1;
+                if (!eng.forward(&out.tokens.back(), 1, 1, nullptr, err, &nxt)) { std::fprintf(stderr, "guarded step: %s\n", err.c_str()); return false; }
+                std::vector<float> st;
+                if (!eng.last_streams(st, 1, err)) { std::fprintf(stderr, "guarded streams: %s\n", err.c_str()); return false; }
+                const bool is_stop = (nxt == 248046 || nxt == 248044);
+                if (!is_stop) accumulate(st.data(), 1, fsum, fcnt);
+                out.tokens.push_back(nxt);
+                if (is_stop) { stop = true; break; }
+            }
+            out.finished = stop;
+            out.score = geom_score(psum, pcnt, fsum, fcnt);
+            if (!stop) {
+                if (!eng.snapshot_state(out.snap, err)) { std::fprintf(stderr, "guarded snapshot: %s\n", err.c_str()); return false; }
+            }
+            return true;
+        };
+        auto continue_restored = [&](GR& g, int rs, int re, float alpha) -> bool {
+            if (g.finished) return true;
+            eng.set_latent_active(true);
+            eng.set_latent_range(rs, re);
+            eng.set_latent_alpha(alpha);
+            if (!eng.restore_state(g.snap, err)) { std::fprintf(stderr, "guarded restore: %s\n", err.c_str()); return false; }
+            while (static_cast<int>(g.tokens.size()) < NG) {
+                int nxt = -1;
+                if (!eng.forward(&g.tokens.back(), 1, 1, nullptr, err, &nxt)) { std::fprintf(stderr, "guarded cont: %s\n", err.c_str()); return false; }
+                const bool is_stop = (nxt == 248046 || nxt == 248044);
+                g.tokens.push_back(nxt);
+                if (is_stop) { g.finished = true; break; }
+            }
+            return true;
+        };
+        auto run_full = [&](int rs, int re, float alpha, const std::vector<int>& prompt, std::vector<int>& toks) -> bool {
+            int cur = -1;
+            if (!prefill_prompt(prompt, rs, re, alpha, cur)) return false;
+            toks.clear(); toks.push_back(cur);
+            bool stop = (cur == 248046 || cur == 248044);
+            while (!stop && static_cast<int>(toks.size()) < NG) {
+                int nxt = -1;
+                if (!eng.forward(&toks.back(), 1, 1, nullptr, err, &nxt)) { std::fprintf(stderr, "guarded full step: %s\n", err.c_str()); return false; }
+                toks.push_back(nxt);
+                if (nxt == 248046 || nxt == 248044) stop = true;
+            }
+            return true;
+        };
+        const int rsA = 8, reA = 12; const float alA = 0.25f;
+        const int rsB = 20, reB = 24; const float alB = 1.0f;
+        for (size_t pi = 0; pi < plist.size(); ++pi) {
+            const std::vector<int>& prompt = plist[pi];
+            const int P = static_cast<int>(prompt.size());
+            if (P < 1) continue;
+            if (o.guarded_mode == "selfcheck") {
+                GR ga;
+                std::vector<int> full;
+                if (!run_full(rsA, reA, alA, prompt, full)) return 1;
+                if (!run_prefix(rsA, reA, alA, prompt, ga)) return 1;
+                const size_t pre_n = ga.tokens.size();
+                if (!continue_restored(ga, rsA, reA, alA)) return 1;
+                const bool parity = (ga.tokens == full);
+                std::ostream& os = rout ? static_cast<std::ostream&>(rout) : std::cout;
+                os << "{\"prompt_index\":" << pi << ",\"prompt_tokens\":" << P << ",\"K\":" << K << ",\"mode\":\"selfcheck\",\"prefix_tokens\":" << pre_n
+                   << ",\"parity\":" << (parity ? "true" : "false") << ",\"tokens\":[";
+                for (size_t i = 0; i < ga.tokens.size(); ++i) os << (i ? "," : "") << ga.tokens[i];
+                os << "],\"full_tokens\":[";
+                for (size_t i = 0; i < full.size(); ++i) os << (i ? "," : "") << full[i];
+                os << "],\"snapshot_bytes\":" << ga.snap.size() << "}\n";
+                os.flush();
+                continue;
+            }
+            GR ga, gb;
+            if (!run_prefix(rsA, reA, alA, prompt, ga)) return 1;
+            if (!run_prefix(rsB, reB, alB, prompt, gb)) return 1;
+            int win = 0;
+            if (o.guarded_mode == "alwaysA") win = 0;
+            else if (o.guarded_mode == "alwaysB") win = 1;
+            else if (o.guarded_mode == "lower") win = (gb.score < ga.score) ? 1 : 0;
+            else win = (gb.score > ga.score) ? 1 : 0;   // higher / default
+            GR& gw = (win == 1) ? gb : ga;
+            const size_t pre_n = gw.tokens.size();
+            if (!continue_restored(gw, win == 1 ? rsB : rsA, win == 1 ? reB : reA, win == 1 ? alB : alA)) return 1;
+            std::ostream& os = rout ? static_cast<std::ostream&>(rout) : std::cout;
+            os << "{\"prompt_index\":" << pi << ",\"prompt_tokens\":" << P << ",\"K\":" << K << ",\"mode\":\"" << o.guarded_mode
+               << "\",\"scores\":[" << ga.score << "," << gb.score << "],\"winner\":\"" << (win == 1 ? "B" : "A")
+               << "\",\"prefix_tokens\":" << pre_n << ",\"tokens\":[";
+            for (size_t i = 0; i < gw.tokens.size(); ++i) os << (i ? "," : "") << gw.tokens[i];
+            os << "],\"snapshot_bytes\":" << gw.snap.size() << "}\n";
+            os.flush();
+        }
+        return 0;
     }
     if (!o.navigate_path_file.empty()) {
         // ORBIS-JEPA R53: multi-branch causal probe at the residual/attention/MLP re-entry path with REAL

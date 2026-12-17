@@ -111,12 +111,18 @@ public:
     bool probe_begin(std::string& err);
     bool probe_run(const int* ids, int N, int* argmax_out, std::string& err);
     bool probe_commit(int n_keep, std::string& err);
+    // ORBIS-JEPA R57: full-state snapshot/restore beyond the 16-token verify window (mixer state arena,
+    // PLE conv history/context, position). Requires the non-elastic layout (--elastic off).
+    bool snapshot_state(std::vector<uint8_t>& out, std::string& err);
+    bool restore_state(const std::vector<uint8_t>& in, std::string& err);
     // the owner's Loop (opt.loop_passes >= 2): true = the next forward() calls run the stock single pass (--serve: a request with loop_passes=1).  Change it only on an empty context (reset()).
     void set_loop_bypass(bool b);
     bool set_engram_adapter_coeff(const std::vector<float>& coeff, std::string& err);
     int engram_adapter_rank() const;
     bool loop_loaded() const;
     int pos() const { return pos_; }
+    int cfg_D() const;
+    int cfg_hc() const;
     // ---- batch slots (--parallel N = opt.slots): every slot is an independent sequence with its own position, GDN / KV state, PLE context and decode graphs.  Everything above (forward, reset,
     // pos, the speculative windows ...) works on the CURRENT slot (select_slot); with one slot nothing changes.  MTP speculation is for slot 0 only.  reset() empties the current slot.
     int slots() const;
