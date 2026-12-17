@@ -1458,10 +1458,11 @@ int main(int argc, char** argv) {
                         // alpha = clip(d.r / ||d||^2, 0, 2) minimises ||z_A0 + alpha*d - goal||^2 along that line.
                         std::vector<float> dvec(z0.size());
                         for (size_t i = 0; i < z0.size(); ++i) dvec[i] = z1[i] - z0[i];
-                        const std::vector<float>& du = (md == "r70_dose_shuffled") ? prev_d : dvec;
+                        const bool use_prev = (md == "r70_dose_shuffled");
                         double dd = 0.0, dr = 0.0, nd = 0.0, nr = 0.0;
                         for (size_t i = 0; i < z0.size(); ++i) {
-                            const double dv = static_cast<double>(du[i]);
+                            const double dv = use_prev ? (i < prev_d.size() ? static_cast<double>(prev_d[i]) : 0.0)
+                                                       : static_cast<double>(dvec[i]);
                             const double rv = static_cast<double>(goal[i]) - static_cast<double>(z0[i]);
                             dd += dv * dv; dr += dv * rv; nd += dv * dv; nr += rv * rv;
                         }
