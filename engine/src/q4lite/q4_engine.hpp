@@ -42,6 +42,7 @@ struct EngineOptions {
     int latent_ranges_n = 0;     // ORBIS-JEPA R48: optional disjoint extra-pass layer ranges (pairs [start,end)); empty = single [loop_core_start,loop_core_end)
     int latent_ranges[8][2] = {{0, 0}};
     int inter_n = 0;             // ORBIS-JEPA R66 follow-up: component-level causal interventions (comma list, up to 4)
+    bool inter_active = true;    // ORBIS-JEPA R71: runtime toggle for the intervention set (branch probe A0 vs GEN)
     int inter_layer[4] = {-1, -1, -1, -1};   // target layer (-1 = off)
     int inter_tag[4] = {0, 0, 0, 0};         // 1 = mixer_y (Attention/GDN output), 2 = moe_y (MLP/MoE output), 3 = h_out (residual after layer)
     int inter_mode[4] = {0, 0, 0, 0};        // 1 = zero, 2 = norm-matched random (seed), 3 = sign flip, 4 = half scale
@@ -112,6 +113,7 @@ public:
     // forward from the SAME committed state (GDN/attention/KV states are not written, only verify buffers);
     // probe_commit(n_keep) commits the LAST probe_run's state (up to n_keep tokens) via rollback/commit.
     void set_latent_active(bool on);
+void set_intervene_active(bool on);   // ORBIS-JEPA R71: enable/disable the --intervene set at runtime
     void set_latent_alpha(float a);
     void set_latent_range(int start, int end);
     bool probe_begin(std::string& err);

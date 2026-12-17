@@ -1366,9 +1366,10 @@ int main(int argc, char** argv) {
                 const int P = static_cast<int>(prompt.size());
                 if (P < 1) continue;
                 eng.reset(); mtp.reset(); eng.clear_prehead_goal();
-                // R71: latent-core prefill (alpha .25, core [8,28)) so BOTH pass-0 and pass-1
-                // mixer/KV state slots are populated with the prompt for either branch.
-                eng.set_latent_active(true);
+                // R71: both branches are single-pass stock (pass-0 state slots only), so the
+                // prompt is prefilled stock (exact A0 prefill); the generator acts on pass 0.
+                eng.set_latent_active(false);
+                eng.set_intervene_active(false);
                 int cur = -1; int done = 0;
                 while (done < P) {
                     const int n = std::min(eo.max_tokens, P - done);
@@ -1393,6 +1394,7 @@ int main(int argc, char** argv) {
                         // off/plain reference: stock 1-pass branch WITHOUT probe/snapshot machinery
                         int tc = -1;
                         eng.set_latent_active(false);
+                        eng.set_intervene_active(false);
                         if (!eng.forward(&prev, 1, 1, nullptr, err, &tc)) { std::fprintf(stderr, "r70 plain forward: %s\n", err.c_str()); return 1; }
                         std::vector<float> zc;
                         if (!eng.last_prehead(zc, err)) { std::fprintf(stderr, "r70 plain prehead: %s\n", err.c_str()); return 1; }
@@ -1434,9 +1436,10 @@ int main(int argc, char** argv) {
                     std::vector<float> z0, z1;
                     if (!eng.probe_begin(err)) { std::fprintf(stderr, "r70 probe begin: %s\n", err.c_str()); return 1; }
                     eng.set_latent_active(false);
+                    eng.set_intervene_active(false);   // branch 0: A0 stock (no intervention)
                     if (!eng.probe_run(&prev, 1, &t0, err)) { std::fprintf(stderr, "r70 probe A0: %s\n", err.c_str()); return 1; }
                     if (!eng.last_prehead(z0, err)) { std::fprintf(stderr, "r70 prehead A0: %s\n", err.c_str()); return 1; }
-                    eng.set_latent_active(true);
+                    eng.set_intervene_active(true);    // branch 1: GEN = stock pass-0 with R67 damping
                     if (!eng.probe_run(&prev, 1, &t1, err)) { std::fprintf(stderr, "r70 probe GEN: %s\n", err.c_str()); return 1; }
                     if (!eng.last_prehead(z1, err)) { std::fprintf(stderr, "r70 prehead GEN: %s\n", err.c_str()); return 1; }
                     double e0 = 0.0, e1 = 0.0, c0 = 0.0, c1 = 0.0;
@@ -1447,10 +1450,12 @@ int main(int argc, char** argv) {
                     int tc = -1;
                     std::vector<float> zc;
                     if (ch == 1) {
-                        eng.set_latent_active(true);
+                        eng.set_latent_active(false);
+                        eng.set_intervene_active(true);
                         if (!eng.probe_run(&prev, 1, &tc, err)) { std::fprintf(stderr, "r70 probe chosen GEN: %s\n", err.c_str()); return 1; }
                     } else {
                         eng.set_latent_active(false);
+                        eng.set_intervene_active(false);
                         if (!eng.probe_run(&prev, 1, &tc, err)) { std::fprintf(stderr, "r70 probe chosen A0: %s\n", err.c_str()); return 1; }
                     }
                     if (!eng.last_prehead(zc, err)) { std::fprintf(stderr, "r70 prehead chosen: %s\n", err.c_str()); return 1; }
