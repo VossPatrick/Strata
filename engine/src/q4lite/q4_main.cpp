@@ -1931,7 +1931,12 @@ int main(int argc, char** argv) {
                     if (dot == std::string::npos) continue;
                     int il = 0;
                     try { il = std::stoi(key.substr(1, dot - 1)); } catch (...) { continue; }
-                    const std::string tag = key.substr(dot + 1);
+                    std::string tag = key.substr(dot + 1);
+                    int cap_pass = 0;
+                    if (tag.size() > 3 && tag[0] == 'p' && tag[1] >= '1' && tag[1] <= '9' && tag[2] == '.') {
+                        cap_pass = tag[1] - '0';
+                        tag = tag.substr(3);
+                    }
                     if (!cap_wanted(il, tag)) continue;
                     const auto& data = kv.second;
                     if (data.empty() || data.size() % static_cast<size_t>(n_tok) != 0) continue;
@@ -1941,6 +1946,7 @@ int main(int argc, char** argv) {
                     bf.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size() * sizeof(float)));
                     man << "{\"job\":\"" << id << "\",\"call\":" << cap_call << ",\"chunk_start\":" << chunk_start
                         << ",\"n_tokens\":" << n_tok << ",\"n_logits\":" << nl << ",\"layer\":" << il
+                        << ",\"pass\":" << cap_pass
                         << ",\"tag\":\"" << tag << "\",\"rows\":" << n_tok << ",\"width\":" << width
                         << ",\"file\":\"" << fname << "\"}\n";
                 }

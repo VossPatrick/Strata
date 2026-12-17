@@ -1470,12 +1470,19 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     const int D = c.D, HD = c.hcD();
     cudaStream_t s = I.s;
     cap_.clear();
+    int loop_pass = 0;   // ORBIS-JEPA R66: capture keys carry a pass tag when an extra core pass runs
+    auto capkey = [&](int il, const char* tag) {
+        std::string k = "L" + std::to_string(il);
+        if (loop_pass > 0) k += ".p" + std::to_string(loop_pass);
+        k += "."; k += tag;
+        return k;
+    };
     auto capture = [&](int il, const char* tag, const float* d, int width) {
         if (!opt.capture) return;
         cudaStreamSynchronize(s);
         std::vector<float> v(static_cast<size_t>(N) * width);
         cudaMemcpy(v.data(), d, v.size() * sizeof(float), cudaMemcpyDeviceToHost);
-        cap_["L" + std::to_string(il) + "." + tag] = std::move(v);
+        cap_[capkey(il, tag)] = std::move(v);
     };
     auto tprev = std::chrono::steady_clock::now();
     auto sec = [&](const char* name) {
@@ -2936,7 +2943,6 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         gpu::hc_f32_to_bf16(I.h, I.h_bf16, static_cast<size_t>(N) * HD, s);
     }
     bool bf16_pending_scatter = false;
-    int loop_pass = 0;   // the core pass the layer body runs for (0 = stock; the owner's Loop adds LoRAs on the passes >= 1 and on the coda)
     auto run_layer = [&](int il) -> bool {
         const Layer& Ly = m_->layers[il];
         if (opt.capture) capture(il, "h_in", I.h, HD);
@@ -3001,8 +3007,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             cudaMemcpy(ri.data(), I.ridx, ri.size() * sizeof(int), cudaMemcpyDeviceToHost);
             cudaMemcpy(rwv.data(), I.rw, rwv.size() * sizeof(float), cudaMemcpyDeviceToHost);
             std::vector<float> rf(ri.begin(), ri.end());
-            cap_["L" + std::to_string(il) + ".route_idx"] = std::move(rf);
-            cap_["L" + std::to_string(il) + ".route_w"] = std::move(rwv);
+            cap_[capkey(il, "route_idx")] = std::move(rf);
+            cap_[capkey(il, "route_w")] = std::move(rwv);
         }
         if (use_hc_bf16) {
             bf16_pending_scatter = true;
@@ -3046,16 +3052,18 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 k_latent_lerp<<<static_cast<unsigned>(lerp_blocks), static_cast<unsigned>(lerp_threads), 0, s>>>(
                     I.h, I.loop_anchor, opt.latent_alpha, total_h);
             }
+            loop_pass = p;
             I.mix->set_pass(p);
             if (opt.latent_ranges_n > 0) {
                 for (int ri = 0; ri < opt.latent_ranges_n; ++ri)
                     for (int il = opt.latent_ranges[ri][0]; il < opt.latent_ranges[ri][1]; ++il)
-                        if (!run_layer(il)) { I.mix->set_pass(0); return false; }
+                        if (!run_layer(il)) { I.mix->set_pass(0); loop_pass = 0; return false; }
             } else {
                 for (int il = cs; il < ce; ++il)
-                    if (!run_layer(il)) { I.mix->set_pass(0); return false; }
+                    if (!run_layer(il)) { I.mix->set_pass(0); loop_pass = 0; return false; }
             }
         }
+        loop_pass = 0;
         I.mix->set_pass(0);
         for (int il = ce; il < c.n_layers; ++il)
             if (!run_layer(il)) return false;
