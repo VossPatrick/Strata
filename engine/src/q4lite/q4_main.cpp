@@ -1366,7 +1366,9 @@ int main(int argc, char** argv) {
                 const int P = static_cast<int>(prompt.size());
                 if (P < 1) continue;
                 eng.reset(); mtp.reset(); eng.clear_prehead_goal();
-                eng.set_latent_active(false);   // A0 stock prefill (unchanged from A0)
+                // R71: latent-core prefill (alpha .25, core [8,28)) so BOTH pass-0 and pass-1
+                // mixer/KV state slots are populated with the prompt for either branch.
+                eng.set_latent_active(true);
                 int cur = -1; int done = 0;
                 while (done < P) {
                     const int n = std::min(eo.max_tokens, P - done);
@@ -1387,6 +1389,17 @@ int main(int argc, char** argv) {
                 std::vector<float> zprev = zpre;
                 for (int step = 1; step < NG; ++step) {
                     if (tokens.back() == 248046 || tokens.back() == 248044) break;
+                    if (md == "r70_plain") {
+                        // off/plain reference: stock 1-pass branch WITHOUT probe/snapshot machinery
+                        int tc = -1;
+                        eng.set_latent_active(false);
+                        if (!eng.forward(&prev, 1, 1, nullptr, err, &tc)) { std::fprintf(stderr, "r70 plain forward: %s\n", err.c_str()); return 1; }
+                        std::vector<float> zc;
+                        if (!eng.last_prehead(zc, err)) { std::fprintf(stderr, "r70 plain prehead: %s\n", err.c_str()); return 1; }
+                        prev = tc; zprev = zpre; zpre = zc; tokens.push_back(tc);
+                        if (tc == 248046 || tc == 248044) break;
+                        continue;
+                    }
                     std::vector<float> zmtp;
                     if (!mtp.prehead_to_host(mtp.last_n() - 1, zmtp, err)) { std::fprintf(stderr, "r70 mtp prehead: %s\n", err.c_str()); return 1; }
                     std::vector<float> goal(zpre.size());
