@@ -42,6 +42,46 @@ __global__ void k_latent_lerp(float* h, const float* anchor, float alpha, size_t
     if (i < total) h[i] = anchor[i] + alpha * (h[i] - anchor[i]);
 }
 
+// ORBIS-JEPA R66 follow-up: component-level causal intervention (zero / norm-matched random / sign flip / half).
+__device__ __forceinline__ float k_inter_hash(unsigned int x) {
+    x ^= x >> 16; x *= 0x7feb352dU; x ^= x >> 15; x *= 0x846ca68bU; x ^= x >> 16;
+    return (static_cast<float>(x) / 4294967296.0f) * 2.0f - 1.0f;
+}
+__global__ void k_intervene(float* y, int N, int W, int mode, unsigned int seed) {
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= N) return;
+    float* r = y + static_cast<size_t>(row) * static_cast<size_t>(W);
+    if (mode == 1) {
+        for (int i = static_cast<int>(threadIdx.x); i < W; i += static_cast<int>(blockDim.x)) r[i] = 0.0f;
+        return;
+    }
+    if (mode == 3) {
+        for (int i = static_cast<int>(threadIdx.x); i < W; i += static_cast<int>(blockDim.x)) r[i] = -r[i];
+        return;
+    }
+    if (mode == 4) {
+        for (int i = static_cast<int>(threadIdx.x); i < W; i += static_cast<int>(blockDim.x)) r[i] = 0.5f * r[i];
+        return;
+    }
+    if (mode == 2) {
+        float s = 0.0f;
+        for (int i = static_cast<int>(threadIdx.x); i < W; i += static_cast<int>(blockDim.x)) { float v = r[i]; s += v * v; }
+        __shared__ float sh[256];
+        sh[threadIdx.x] = s; __syncthreads();
+        for (int off = static_cast<int>(blockDim.x) >> 1; off > 0; off >>= 1) {
+            if (static_cast<int>(threadIdx.x) < off) sh[threadIdx.x] += sh[threadIdx.x + off];
+            __syncthreads();
+        }
+        const float norm = sqrtf(sh[0]);
+        const float inv = norm / sqrtf(static_cast<float>(W));
+        for (int i = static_cast<int>(threadIdx.x); i < W; i += static_cast<int>(blockDim.x)) {
+            const unsigned int base = seed ^ (static_cast<unsigned int>(row) * 0x9e3779b9U) ^ (static_cast<unsigned int>(i) * 0x85ebca6bU);
+            const float a = k_inter_hash(base) + k_inter_hash(base ^ 0x5bd1e995U) + k_inter_hash(base ^ 0x27d4eb2fU);
+            r[i] = a * inv;
+        }
+    }
+}
+
 // ORBIS-JEPA R51 supplement (ORBIS-NAVIGATE): blend the pre-head state x (D floats) toward causal goal g:
 // x <- x + lambda*(g - x), applied only to the last row before FWHT/lm_head.
 __global__ void k_prehead_blend(float* x, const float* goal, float lambda, int D) {
@@ -2943,6 +2983,11 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         gpu::hc_f32_to_bf16(I.h, I.h_bf16, static_cast<size_t>(N) * HD, s);
     }
     bool bf16_pending_scatter = false;
+    auto apply_inter = [&](int il, int tag, float* d, int width) {
+        if (opt.inter_layer != il || opt.inter_tag != tag || opt.inter_mode <= 0) return;
+        if (opt.inter_pass >= 0 && opt.inter_pass != loop_pass) return;
+        k_intervene<<<static_cast<unsigned>(N), 256, 0, s>>>(d, N, width, opt.inter_mode, opt.inter_seed);
+    };
     auto run_layer = [&](int il) -> bool {
         const Layer& Ly = m_->layers[il];
         if (opt.capture) capture(il, "h_in", I.h, HD);
@@ -2983,6 +3028,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                                  : (Ly.is_full ? I.mix->attn(il, I.x, I.xr, N, pos_, I.y, s, err) : I.mix->gdn(il, I.x, I.xr, N, pos_, I.y, s, err));
         if (!okm) return false;
         if (loop_run) I.loop->lora_add(0, loop_pass, il, I.x, I.y, N, s);   // the owner's Loop: attn LoRA on the token mixer's output
+        apply_inter(il, 1, I.y, D);   // ORBIS-JEPA R66: component intervention on Attention/GDN output
         capture(il, "mixer_y", I.y, D);
         sec(Ly.is_full ? "attn" : "gdn");
         if (use_hc_bf16) {
@@ -2998,6 +3044,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         const bool fuse_pf_mi = !use_hc_bf16 && bw::enabled(opt.device) && !loop_run && !latent_run && !opt.capture && has_data(Ly.hc_mlp.inject);
         f_moe(il, s, fuse_pf_mi);
         if (!stage_err.empty()) { err = stage_err; return false; }
+        apply_inter(il, 2, I.y, D);   // ORBIS-JEPA R66: component intervention on MLP/MoE output
         if (loop_run) I.loop->lora_add(1, loop_pass, il, I.x, I.y, N, s);   // mlp LoRA on the MoE block's output
         if (opt.capture) {
             capture(il, "moe_y", I.y, D);
@@ -3022,6 +3069,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             engram_hidden_inject(s, il);
             if (!eng_inj_ok) return false;
         }
+        apply_inter(il, 3, I.h, HD);   // ORBIS-JEPA R66: component intervention on residual state after the layer
         capture(il, "h_out", I.h, HD);
         return true;
     };
