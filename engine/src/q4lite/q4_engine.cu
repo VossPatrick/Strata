@@ -2984,9 +2984,11 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     }
     bool bf16_pending_scatter = false;
     auto apply_inter = [&](int il, int tag, float* d, int width) {
-        if (opt.inter_layer != il || opt.inter_tag != tag || opt.inter_mode <= 0) return;
-        if (opt.inter_pass >= 0 && opt.inter_pass != loop_pass) return;
-        k_intervene<<<static_cast<unsigned>(N), 256, 0, s>>>(d, N, width, opt.inter_mode, opt.inter_seed);
+        for (int k = 0; k < opt.inter_n; ++k) {
+            if (opt.inter_layer[k] != il || opt.inter_tag[k] != tag || opt.inter_mode[k] <= 0) continue;
+            if (opt.inter_pass[k] >= 0 && opt.inter_pass[k] != loop_pass) continue;
+            k_intervene<<<static_cast<unsigned>(N), 256, 0, s>>>(d, N, width, opt.inter_mode[k], opt.inter_seed[k]);
+        }
     };
     auto run_layer = [&](int il) -> bool {
         const Layer& Ly = m_->layers[il];

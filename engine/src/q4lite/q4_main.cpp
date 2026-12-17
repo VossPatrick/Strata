@@ -718,24 +718,33 @@ int main(int argc, char** argv) {
         eo.allow_wide_win = (slots_asked <= 1) && !wf_ec && (free0 > static_cast<uint64_t>(wf_b) + (1536ull << 20));
     }
     eo.profile = o.profile || std::getenv("STRATA_Q4_PROFILE") != nullptr;
-    if (!o.intervene_spec.empty()) {   // ORBIS-JEPA R66 follow-up: TAG:LAYER:MODE:SEED[:PASS]
-        char tag[32] = {0}; int il = -1, pass = -1; unsigned int seed = 0; char mode[32] = {0};
-        char spec[160]; std::snprintf(spec, sizeof(spec), "%s", o.intervene_spec.c_str());
-        int got = std::sscanf(spec, "%31[^:]:%d:%31[^:]:%u:%d", tag, &il, mode, &seed, &pass);
-        if (got < 4) { std::fprintf(stderr, "--intervene: bad spec '%s' (TAG:LAYER:MODE:SEED[:PASS])\n", spec); return 2; }
-        int tg = 0;
-        if (!std::strcmp(tag, "mixer_y")) tg = 1;
-        else if (!std::strcmp(tag, "moe_y")) tg = 2;
-        else if (!std::strcmp(tag, "h_out")) tg = 3;
-        else { std::fprintf(stderr, "--intervene: unknown tag '%s'\n", tag); return 2; }
-        int md = 0;
-        if (!std::strcmp(mode, "zero")) md = 1;
-        else if (!std::strcmp(mode, "rand")) md = 2;
-        else if (!std::strcmp(mode, "sign")) md = 3;
-        else if (!std::strcmp(mode, "half")) md = 4;
-        else { std::fprintf(stderr, "--intervene: unknown mode '%s'\n", mode); return 2; }
-        if (il < 0 || il >= 40) { std::fprintf(stderr, "--intervene: layer out of range\n"); return 2; }
-        eo.inter_layer = il; eo.inter_tag = tg; eo.inter_mode = md; eo.inter_seed = seed; eo.inter_pass = pass;
+    if (!o.intervene_spec.empty()) {   // ORBIS-JEPA R66 follow-up: comma list of TAG:LAYER:MODE:SEED[:PASS] (up to 4)
+        size_t pos = 0;
+        while (pos <= o.intervene_spec.size() && eo.inter_n < 4) {
+            const size_t comma = o.intervene_spec.find(',', pos);
+            const std::string part = o.intervene_spec.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+            if (part.empty()) break;
+            char tag[32] = {0}; int il = -1, pass = -1; unsigned int seed = 0; char mode[32] = {0};
+            char spec[160]; std::snprintf(spec, sizeof(spec), "%s", part.c_str());
+            int got = std::sscanf(spec, "%31[^:]:%d:%31[^:]:%u:%d", tag, &il, mode, &seed, &pass);
+            if (got < 4) { std::fprintf(stderr, "--intervene: bad spec '%s' (TAG:LAYER:MODE:SEED[:PASS])\n", spec); return 2; }
+            int tg = 0;
+            if (!std::strcmp(tag, "mixer_y")) tg = 1;
+            else if (!std::strcmp(tag, "moe_y")) tg = 2;
+            else if (!std::strcmp(tag, "h_out")) tg = 3;
+            else { std::fprintf(stderr, "--intervene: unknown tag '%s'\n", tag); return 2; }
+            int md = 0;
+            if (!std::strcmp(mode, "zero")) md = 1;
+            else if (!std::strcmp(mode, "rand")) md = 2;
+            else if (!std::strcmp(mode, "sign")) md = 3;
+            else if (!std::strcmp(mode, "half")) md = 4;
+            else { std::fprintf(stderr, "--intervene: unknown mode '%s'\n", mode); return 2; }
+            if (il < 0 || il >= 40) { std::fprintf(stderr, "--intervene: layer out of range\n"); return 2; }
+            const int k = eo.inter_n++;
+            eo.inter_layer[k] = il; eo.inter_tag[k] = tg; eo.inter_mode[k] = md; eo.inter_seed[k] = seed; eo.inter_pass[k] = pass;
+            if (comma == std::string::npos) break;
+            pos = comma + 1;
+        }
     }
     KvElastic kv_el;
     if (el_mode) { eo.kv_elastic = &kv_el; eo.kv_init_cells = (slots_asked > 1 && !o.kv_init_set) ? std::min(o.kv_init_cells, 1024) : o.kv_init_cells; }   // --parallel: 1024 cells per slot at start, the pools grow with each slot's context
