@@ -1446,6 +1446,7 @@ int main(int argc, char** argv) {
                     r70_metrics(z0, goal, e0, c0); r70_metrics(z1, goal, e1, c1);
                     int ch = 0;
                     if (md == "r70_always_gen") ch = 1;
+                    else if (md == "r70_always_a0") ch = 0;   // forced A0 branch (rollback parity control)
                     else ch = (e1 < e0 - 1e-12) ? 1 : 0;   // min energy, tie -> A0 fallback
                     int tc = -1;
                     std::vector<float> zc;
