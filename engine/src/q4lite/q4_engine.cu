@@ -63,9 +63,10 @@ __global__ void k_intervene(float* y, int N, int W, int mode, unsigned int seed,
         for (int i = static_cast<int>(threadIdx.x); i < W; i += static_cast<int>(blockDim.x)) r[i] = 0.5f * r[i];
         return;
     }
-    if (mode >= 100) {   // ORBIS-JEPA R70/R72: damp<P> = multiply by max(0, 1 - scale*P/100), P in 1..99
+    if (mode >= 100) {   // ORBIS-JEPA R70/R72/R75: damp<P> = multiply by clip(1 - scale*P/100, 0, 2)
         float f = 1.0f - static_cast<float>(mode - 100) * 0.01f * scale;
         if (f < 0.0f) f = 0.0f;
+        if (f > 2.0f) f = 2.0f;
         for (int i = static_cast<int>(threadIdx.x); i < W; i += static_cast<int>(blockDim.x)) r[i] *= f;
         return;
     }
@@ -1131,6 +1132,9 @@ void Q4Engine::set_latent_active(bool on) { if (p_) p_->latent_active = on; }
 void Q4Engine::set_intervene_active(bool on) { opt.inter_active = on; }   // ORBIS-JEPA R71: branch-toggle for the intervention set
 void Q4Engine::set_intervene_scale(float s) { opt.inter_scale = (s < 0.0f) ? 0.0f : (s > 2.0f ? 2.0f : s); }   // ORBIS-JEPA R72: bounded dose scale
 void Q4Engine::set_intervene_mask(unsigned int m) { opt.inter_mask = m; }   // ORBIS-JEPA R73: active intervention bitmask
+void Q4Engine::set_intervene_entry_scale(int k, float s) {   // ORBIS-JEPA R75: per-site dose scale, bounded [-2,2]
+    if (k >= 0 && k < 16) opt.inter_scale_k[k] = (s < -2.0f) ? -2.0f : (s > 2.0f ? 2.0f : s);
+}
 void Q4Engine::set_latent_alpha(float a) { if (a >= 0.0f && a <= 1.0f) opt.latent_alpha = a; }
 void Q4Engine::set_latent_range(int start, int end) { if (start >= 0 && end <= 40 && start < end) { opt.loop_core_start = start; opt.loop_core_end = end; } }
 
@@ -3010,7 +3014,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             if (!(opt.inter_mask & (1u << k))) continue;
             if (opt.inter_layer[k] != il || opt.inter_tag[k] != tag || opt.inter_mode[k] <= 0) continue;
             if (opt.inter_pass[k] >= 0 && opt.inter_pass[k] != loop_pass) continue;
-            k_intervene<<<static_cast<unsigned>(N), 256, 0, s>>>(d, N, width, opt.inter_mode[k], opt.inter_seed[k], opt.inter_scale);
+            k_intervene<<<static_cast<unsigned>(N), 256, 0, s>>>(d, N, width, opt.inter_mode[k], opt.inter_seed[k], opt.inter_scale * opt.inter_scale_k[k]);
         }
     };
     auto run_layer = [&](int il) -> bool {

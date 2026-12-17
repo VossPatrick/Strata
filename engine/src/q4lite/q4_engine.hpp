@@ -45,6 +45,7 @@ struct EngineOptions {
     bool inter_active = true;    // ORBIS-JEPA R71: runtime toggle for the intervention set (branch probe A0 vs GEN)
     float inter_scale = 1.0f;    // ORBIS-JEPA R72: dose scale for damp<P> interventions (alpha, bounded 0..2)
     unsigned int inter_mask = 0xFFFFu;   // ORBIS-JEPA R73: bitmask of active intervention entries (single-site causal basis probes)
+    float inter_scale_k[16] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};   // ORBIS-JEPA R75: per-site dose scale (negative = amplify)
     int inter_layer[16] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};   // target layer (-1 = off)
     int inter_tag[16] = {0};     // 1 = mixer_y (Attention/GDN output), 2 = moe_y (MLP/MoE output), 3 = h_out (residual after layer)
     int inter_mode[16] = {0};    // 1 = zero, 2 = norm-matched random (seed), 3 = sign flip, 4 = half scale, >=100 = damp (1-P/100)
@@ -119,6 +120,7 @@ public:
 void set_intervene_active(bool on);   // ORBIS-JEPA R71: enable/disable the --intervene set at runtime
 void set_intervene_scale(float s);    // ORBIS-JEPA R72: dose scale for damp<P> (alpha in 0..2)
 void set_intervene_mask(unsigned int m);   // ORBIS-JEPA R73: bitmask of active --intervene entries
+void set_intervene_entry_scale(int k, float s);   // ORBIS-JEPA R75: per-site dose scale (bounded [-2,2])
     void set_latent_alpha(float a);
     void set_latent_range(int start, int end);
     bool probe_begin(std::string& err);

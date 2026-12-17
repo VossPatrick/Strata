@@ -1362,6 +1362,7 @@ int main(int argc, char** argv) {
             };
             const bool sub_mode = (md.rfind("r70_sub_", 0) == 0);
             const bool head_mode = (md.rfind("r74_head_", 0) == 0);   // ORBIS-JEPA R74: frozen-head projected latent energy
+            const bool proj_mode = (md.rfind("r75_proj_", 0) == 0);   // ORBIS-JEPA R75: causal-subspace projection correction
             int basis_rank = 0;
             std::vector<float> prev_zpre_r70;
             for (size_t pi = 0; pi < plist.size(); ++pi) {
@@ -1391,8 +1392,9 @@ int main(int argc, char** argv) {
                 // same one-token probe as the first decision step, restore the exact state, then
                 // orthonormalise the response vectors (Gram-Schmidt, no training).
                 std::vector<std::vector<float>> basis;
+                std::vector<std::vector<double>> site_coords;   // R75: coordinates of each site response in the orthonormal basis
                 basis_rank = 0;
-                if (sub_mode) {
+                if (sub_mode || proj_mode) {
                     std::vector<uint8_t> snap;
                     if (!eng.snapshot_state(snap, err)) { std::fprintf(stderr, "r70 basis snapshot: %s\n", err.c_str()); return 1; }
                     auto basis_probe = [&](unsigned int mask, std::vector<float>& z) -> bool {
@@ -1401,6 +1403,7 @@ int main(int argc, char** argv) {
                         eng.set_intervene_active(mask != 0);
                         eng.set_intervene_mask(mask);
                         eng.set_intervene_scale(1.0f);
+                        for (int kk = 0; kk < eo.inter_n; ++kk) eng.set_intervene_entry_scale(kk, 1.0f);
                         int junk = -1;
                         if (!eng.forward(&cur, 1, 1, nullptr, err, &junk)) return false;
                         return eng.last_prehead(z, err);
@@ -1434,8 +1437,18 @@ int main(int argc, char** argv) {
                         basis.push_back(v);
                     }
                     basis_rank = static_cast<int>(basis.size());
+                    if (proj_mode) {
+                        site_coords.assign(raw.size(), std::vector<double>(basis.size(), 0.0));
+                        for (size_t k = 0; k < raw.size(); ++k)
+                            for (size_t j = 0; j < basis.size(); ++j) {
+                                double dot = 0.0;
+                                for (size_t i = 0; i < raw[k].size(); ++i) dot += static_cast<double>(raw[k][i]) * basis[j][i];
+                                site_coords[k][j] = dot;
+                            }
+                    }
                 }
                 std::vector<double> prev_dC;
+                std::vector<double> prev_rC;   // R75: previous token's subspace residual (shuffled control)
                 std::vector<double> prev_dH;
                 std::vector<int> tokens; tokens.push_back(cur);
                 std::vector<int> chosen, tok0, tok1;
@@ -1463,18 +1476,21 @@ int main(int argc, char** argv) {
                     std::vector<float> goal(zpre.size());
                     if (md == "r70_min_energy" || md == "r70_always_gen" || md == "r70_always_a0" || md == "r70_offzero" ||
                         md == "r70_dose_avg" || md == "r70_dose_shuffled" || md == "r70_sub_avg" || md == "r70_sub_shuffled" ||
-                        md == "r74_head_avg" || md == "r74_head_shuffled") {
+                        md == "r74_head_avg" || md == "r74_head_shuffled" ||
+                        md == "r75_proj_avg" || md == "r75_proj_shuffled") {
                         for (size_t i = 0; i < goal.size(); ++i) goal[i] = 0.5f * (zmtp[i] + zpre[i]);
-                    } else if (md == "r70_persistence" || md == "r70_dose_persistence" || md == "r70_sub_persistence" || md == "r74_head_persistence") {
+                    } else if (md == "r70_persistence" || md == "r70_dose_persistence" || md == "r70_sub_persistence" ||
+                               md == "r74_head_persistence" || md == "r75_proj_persistence") {
                         goal = zpre;
-                    } else if (md == "r70_extrapolation" || md == "r70_dose_extrapolation" || md == "r70_sub_extrapolation" || md == "r74_head_extrapolation") {
+                    } else if (md == "r70_extrapolation" || md == "r70_dose_extrapolation" || md == "r70_sub_extrapolation" ||
+                               md == "r74_head_extrapolation" || md == "r75_proj_extrapolation") {
                         for (size_t i = 0; i < goal.size(); ++i) goal[i] = 2.0f * zpre[i] - zprev[i];
                     } else if (md == "r70_wrongctx") {
                         const std::vector<float>& cw = prev_zpre_r70.empty() ? zpre : prev_zpre_r70;
                         for (size_t i = 0; i < goal.size(); ++i) goal[i] = 0.5f * (zmtp[i] + cw[i]);
-                    } else if (md == "r70_zero" || md == "r70_dose_zero" || md == "r70_sub_zero" || md == "r74_head_zero") {
+                    } else if (md == "r70_zero" || md == "r70_dose_zero" || md == "r70_sub_zero" || md == "r74_head_zero" || md == "r75_proj_zero") {
                         for (size_t i = 0; i < goal.size(); ++i) goal[i] = 0.0f;
-                    } else if (md == "r70_random" || md == "r70_dose_random" || md == "r70_sub_random" || md == "r74_head_random") {
+                    } else if (md == "r70_random" || md == "r70_dose_random" || md == "r70_sub_random" || md == "r74_head_random" || md == "r75_proj_random") {
                         double nrm = 0.0;
                         for (float v : zpre) nrm += static_cast<double>(v) * v;
                         nrm = std::sqrt(nrm);
@@ -1502,6 +1518,9 @@ int main(int argc, char** argv) {
                     if (!eng.last_prehead(z1, err)) { std::fprintf(stderr, "r70 prehead GEN: %s\n", err.c_str()); return 1; }
                     double e0 = 0.0, e1 = 0.0, c0 = 0.0, c1 = 0.0;
                     r70_metrics(z0, goal, e0, c0); r70_metrics(z1, goal, e1, c1);
+                    std::vector<float> wuse;
+                    std::vector<double> rC_cur;
+                    double proj_normg = 1.0;
                     int ch = 0;
                     float alpha = 1.0f;
                     double align_cos = 0.0;
@@ -1583,6 +1602,78 @@ int main(int argc, char** argv) {
                         ch = (alpha > 0.05f) ? 1 : 0;
                         prev_dH = dH;
                     }
+                    else if (proj_mode) {
+                        // ORBIS-JEPA R75: causal-subspace projection correction. Target coordinate vector
+                        // rC = B(g - z0) is realised by per-site doses w solving C w = rC, where C holds the
+                        // coordinates of each single-site causal response d_k in the orthonormal basis B.
+                        const int R = static_cast<int>(basis.size());
+                        const int K = static_cast<int>(site_coords.size());
+                        if (R == 0 || K == 0) { ch = 0; alpha = 0.0f; e0 = e1 = 0.0; }
+                        else {
+                            const size_t D = z0.size();
+                            double pg2 = 0.0;
+                            for (int j = 0; j < R; ++j) {
+                                double bg = 0.0;
+                                for (size_t i = 0; i < D; ++i) bg += static_cast<double>(basis[j][i]) * goal[i];
+                                pg2 += bg * bg;
+                            }
+                            proj_normg = std::sqrt(std::max(1e-24, pg2));
+                            std::vector<double> rC(R, 0.0);
+                            for (int j = 0; j < R; ++j)
+                                for (size_t i = 0; i < D; ++i)
+                                    rC[j] += static_cast<double>(basis[j][i]) * (static_cast<double>(goal[i]) - z0[i]);
+                            rC_cur = rC;
+                            double e0s = 0.0; for (int j = 0; j < R; ++j) e0s += rC[j] * rC[j];
+                            e0 = std::sqrt(e0s) / proj_normg;
+                            e1 = e0;
+                            if (md == "r75_proj_shuffled" && static_cast<int>(prev_rC.size()) == R) {
+                                rC = prev_rC;
+                            } else if (md == "r75_proj_shuffled") {
+                                std::fill(rC.begin(), rC.end(), 0.0);
+                            }
+                            // Normal equations (C^T C + ridge) w = C^T rC; C[j][k] = site_coords[k][j].
+                            std::vector<std::vector<double>> M(K, std::vector<double>(K + 1, 0.0));
+                            double trace = 0.0;
+                            for (int k1 = 0; k1 < K; ++k1) {
+                                for (int k2 = 0; k2 < K; ++k2) {
+                                    double s = 0.0;
+                                    for (int j = 0; j < R; ++j) s += site_coords[k1][j] * site_coords[k2][j];
+                                    M[k1][k2] = s;
+                                }
+                                double b = 0.0;
+                                for (int j = 0; j < R; ++j) b += site_coords[k1][j] * rC[j];
+                                M[k1][K] = b;
+                                trace += M[k1][k1];
+                            }
+                            const double ridge = 1e-10 * std::max(1.0, trace);
+                            for (int k = 0; k < K; ++k) M[k][k] += ridge;
+                            std::vector<double> w(K, 0.0);
+                            bool sing = false;
+                            for (int c = 0; c < K; ++c) {
+                                int piv = c;
+                                for (int r = c + 1; r < K; ++r) if (std::fabs(M[r][c]) > std::fabs(M[piv][c])) piv = r;
+                                if (std::fabs(M[piv][c]) < 1e-18) { sing = true; break; }
+                                std::swap(M[c], M[piv]);
+                                const double inv = 1.0 / M[c][c];
+                                for (int cc = c; cc <= K; ++cc) M[c][cc] *= inv;
+                                for (int r = 0; r < K; ++r) if (r != c) {
+                                    const double f = M[r][c];
+                                    for (int cc = c; cc <= K; ++cc) M[r][cc] -= f * M[c][cc];
+                                }
+                            }
+                            if (!sing) for (int k = 0; k < K; ++k) w[k] = M[k][K];
+                            wuse.assign(eo.inter_n, 1.0f);
+                            double maxabs = 0.0;
+                            for (int k = 0; k < K && k < eo.inter_n; ++k) {
+                                double wk = w[k];
+                                if (wk > 2.0) wk = 2.0; else if (wk < -2.0) wk = -2.0;
+                                wuse[k] = static_cast<float>(wk);
+                                if (std::fabs(wk) > maxabs) maxabs = std::fabs(wk);
+                            }
+                            alpha = static_cast<float>(maxabs);
+                            ch = (alpha > 0.05f) ? 1 : 0;
+                        }
+                    }
                     else if (md == "r70_always_gen") ch = 1;
                     else if (md == "r70_always_a0") ch = 0;   // forced A0 branch (rollback parity control)
                     else if (md.rfind("r70_dose_", 0) == 0) {
@@ -1611,8 +1702,12 @@ int main(int argc, char** argv) {
                     if (ch == 1) {
                         eng.set_latent_active(false);
                         eng.set_intervene_active(true);
-                        eng.set_intervene_scale(alpha);
+                        if (proj_mode) {
+                            eng.set_intervene_scale(1.0f);
+                            for (int k = 0; k < eo.inter_n; ++k) eng.set_intervene_entry_scale(k, (k < static_cast<int>(wuse.size())) ? wuse[k] : 1.0f);
+                        } else eng.set_intervene_scale(alpha);
                         if (!eng.probe_run(&prev, 1, &tc, err)) { std::fprintf(stderr, "r70 probe chosen GEN: %s\n", err.c_str()); return 1; }
+                        if (proj_mode) { for (int k = 0; k < eo.inter_n; ++k) eng.set_intervene_entry_scale(k, 1.0f); }
                         eng.set_intervene_scale(1.0f);
                     } else {
                         eng.set_latent_active(false);
@@ -1620,6 +1715,19 @@ int main(int argc, char** argv) {
                         if (!eng.probe_run(&prev, 1, &tc, err)) { std::fprintf(stderr, "r70 probe chosen A0: %s\n", err.c_str()); return 1; }
                     }
                     if (!eng.last_prehead(zc, err)) { std::fprintf(stderr, "r70 prehead chosen: %s\n", err.c_str()); return 1; }
+                    if (proj_mode) {
+                        if (ch == 1 && !basis.empty()) {
+                            double s2 = 0.0;
+                            for (const auto& b : basis) {
+                                double dot = 0.0;
+                                for (size_t i = 0; i < zc.size(); ++i) dot += static_cast<double>(b[i]) * (static_cast<double>(zc[i]) - goal[i]);
+                                s2 += dot * dot;
+                            }
+                            e1 = std::sqrt(s2) / proj_normg;
+                        }
+                        align_cos = (e0 - e1) / std::max(1e-12, e0);   // relative subspace energy reduction (positive = improvement)
+                        if (!rC_cur.empty()) prev_rC = rC_cur;
+                    }
                     if (!eng.probe_commit(1, err)) { std::fprintf(stderr, "r70 probe commit: %s\n", err.c_str()); return 1; }
                     chosen.push_back(ch); tok0.push_back(t0); tok1.push_back(t1);
                     e0v.push_back(e0); e1v.push_back(e1); c0v.push_back(c0); c1v.push_back(c1);
