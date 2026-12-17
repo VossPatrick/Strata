@@ -1360,6 +1360,8 @@ int main(int argc, char** argv) {
                 x ^= x >> 16; x *= 0x7feb352dU; x ^= x >> 15; x *= 0x846ca68bU; x ^= x >> 16;
                 return (static_cast<float>(x) / 4294967296.0f) * 2.0f - 1.0f;
             };
+            const bool sub_mode = (md.rfind("r70_sub_", 0) == 0);
+            int basis_rank = 0;
             std::vector<float> prev_zpre_r70;
             for (size_t pi = 0; pi < plist.size(); ++pi) {
                 const std::vector<int>& prompt = plist[pi];
@@ -1383,6 +1385,56 @@ int main(int argc, char** argv) {
                 }
                 std::vector<float> zpre;
                 if (!eng.last_prehead(zpre, err)) { std::fprintf(stderr, "r70 prehead pre: %s\n", err.c_str()); return 1; }
+                // ORBIS-JEPA R73: per-prompt causal response basis. Snapshot the prompt-end state,
+                // measure the pre-head displacement of every single R67 site (mask = 1<<k) with the
+                // same one-token probe as the first decision step, restore the exact state, then
+                // orthonormalise the response vectors (Gram-Schmidt, no training).
+                std::vector<std::vector<float>> basis;
+                basis_rank = 0;
+                if (sub_mode) {
+                    std::vector<uint8_t> snap;
+                    if (!eng.snapshot_state(snap, err)) { std::fprintf(stderr, "r70 basis snapshot: %s\n", err.c_str()); return 1; }
+                    auto basis_probe = [&](unsigned int mask, std::vector<float>& z) -> bool {
+                        if (!eng.restore_state(snap, err)) return false;
+                        eng.set_latent_active(false);
+                        eng.set_intervene_active(mask != 0);
+                        eng.set_intervene_mask(mask);
+                        eng.set_intervene_scale(1.0f);
+                        int junk = -1;
+                        if (!eng.forward(&cur, 1, 1, nullptr, err, &junk)) return false;
+                        return eng.last_prehead(z, err);
+                    };
+                    std::vector<float> z00;
+                    if (!basis_probe(0u, z00)) { std::fprintf(stderr, "r70 basis probe A0: %s\n", err.c_str()); return 1; }
+                    std::vector<std::vector<float>> raw;
+                    for (int k = 0; k < eo.inter_n; ++k) {
+                        std::vector<float> zk;
+                        if (!basis_probe(1u << k, zk)) { std::fprintf(stderr, "r70 basis probe site %d: %s\n", k, err.c_str()); return 1; }
+                        std::vector<float> d(zk.size());
+                        for (size_t i = 0; i < zk.size(); ++i) d[i] = zk[i] - z00[i];
+                        raw.push_back(std::move(d));
+                    }
+                    if (!eng.restore_state(snap, err)) { std::fprintf(stderr, "r70 basis restore: %s\n", err.c_str()); return 1; }
+                    eng.set_intervene_active(false);
+                    eng.set_intervene_mask(0xFFFFu);
+                    eng.set_intervene_scale(1.0f);
+                    for (auto& v : raw) {
+                        double n0 = 0.0; for (float x : v) n0 += static_cast<double>(x) * x;
+                        const double n0s = std::sqrt(n0);
+                        if (n0s < 1e-6) continue;
+                        for (const auto& b : basis) {
+                            double dot = 0.0; for (size_t i = 0; i < v.size(); ++i) dot += static_cast<double>(v[i]) * b[i];
+                            for (size_t i = 0; i < v.size(); ++i) v[i] -= static_cast<float>(dot * b[i]);
+                        }
+                        double n = 0.0; for (float x : v) n += static_cast<double>(x) * x;
+                        const double nn = std::sqrt(n);
+                        if (nn < 0.01 * n0s) continue;
+                        for (float& x : v) x = static_cast<float>(x / nn);
+                        basis.push_back(v);
+                    }
+                    basis_rank = static_cast<int>(basis.size());
+                }
+                std::vector<double> prev_dC;
                 std::vector<int> tokens; tokens.push_back(cur);
                 std::vector<int> chosen, tok0, tok1;
                 std::vector<double> e0v, e1v, c0v, c1v, align_v;
@@ -1408,18 +1460,18 @@ int main(int argc, char** argv) {
                     if (!mtp.prehead_to_host(mtp.last_n() - 1, zmtp, err)) { std::fprintf(stderr, "r70 mtp prehead: %s\n", err.c_str()); return 1; }
                     std::vector<float> goal(zpre.size());
                     if (md == "r70_min_energy" || md == "r70_always_gen" || md == "r70_always_a0" || md == "r70_offzero" ||
-                        md == "r70_dose_avg" || md == "r70_dose_shuffled") {
+                        md == "r70_dose_avg" || md == "r70_dose_shuffled" || md == "r70_sub_avg" || md == "r70_sub_shuffled") {
                         for (size_t i = 0; i < goal.size(); ++i) goal[i] = 0.5f * (zmtp[i] + zpre[i]);
-                    } else if (md == "r70_persistence" || md == "r70_dose_persistence") {
+                    } else if (md == "r70_persistence" || md == "r70_dose_persistence" || md == "r70_sub_persistence") {
                         goal = zpre;
-                    } else if (md == "r70_extrapolation" || md == "r70_dose_extrapolation") {
+                    } else if (md == "r70_extrapolation" || md == "r70_dose_extrapolation" || md == "r70_sub_extrapolation") {
                         for (size_t i = 0; i < goal.size(); ++i) goal[i] = 2.0f * zpre[i] - zprev[i];
                     } else if (md == "r70_wrongctx") {
                         const std::vector<float>& cw = prev_zpre_r70.empty() ? zpre : prev_zpre_r70;
                         for (size_t i = 0; i < goal.size(); ++i) goal[i] = 0.5f * (zmtp[i] + cw[i]);
-                    } else if (md == "r70_zero" || md == "r70_dose_zero") {
+                    } else if (md == "r70_zero" || md == "r70_dose_zero" || md == "r70_sub_zero") {
                         for (size_t i = 0; i < goal.size(); ++i) goal[i] = 0.0f;
-                    } else if (md == "r70_random" || md == "r70_dose_random") {
+                    } else if (md == "r70_random" || md == "r70_dose_random" || md == "r70_sub_random") {
                         double nrm = 0.0;
                         for (float v : zpre) nrm += static_cast<double>(v) * v;
                         nrm = std::sqrt(nrm);
@@ -1450,7 +1502,47 @@ int main(int argc, char** argv) {
                     int ch = 0;
                     float alpha = 1.0f;
                     double align_cos = 0.0;
-                    if (md == "r70_always_gen") ch = 1;
+                    if (sub_mode) {
+                        // ORBIS-JEPA R73: Causal-Subspace Latent Energy. Project the residual g - z0 and
+                        // the branch displacement d on the orthonormal per-prompt causal response basis B:
+                        //   E_C(z) = ||B(z-g)|| / ||Bg||,  alpha_C = clip((d_C . r_C)/||d_C||^2, 0, 2).
+                        const int R = static_cast<int>(basis.size());
+                        if (R == 0) { alpha = 0.0f; ch = 0; }
+                        else {
+                            const size_t D = z0.size();
+                            double pg2 = 0.0;
+                            for (int j = 0; j < R; ++j) {
+                                double bg = 0.0;
+                                for (size_t i = 0; i < D; ++i) bg += static_cast<double>(basis[j][i]) * goal[i];
+                                pg2 += bg * bg;
+                            }
+                            std::vector<double> rC(R, 0.0), dC(R, 0.0);
+                            double e0s = 0.0, e1s = 0.0;
+                            for (int j = 0; j < R; ++j) {
+                                double c0j = 0.0, c1j = 0.0, rj = 0.0, dj = 0.0;
+                                for (size_t i = 0; i < D; ++i) {
+                                    const double b = basis[j][i];
+                                    c0j += b * (static_cast<double>(z0[i]) - goal[i]);
+                                    c1j += b * (static_cast<double>(z1[i]) - goal[i]);
+                                    rj += b * (static_cast<double>(goal[i]) - z0[i]);
+                                    dj += b * (static_cast<double>(z1[i]) - z0[i]);
+                                }
+                                e0s += c0j * c0j; e1s += c1j * c1j; rC[j] = rj; dC[j] = dj;
+                            }
+                            const double normg = std::sqrt(std::max(1e-24, pg2));
+                            e0 = std::sqrt(e0s) / normg; e1 = std::sqrt(e1s) / normg;
+                            if (static_cast<int>(prev_dC.size()) != R) prev_dC.assign(R, 0.0);
+                            const std::vector<double>& du = (md == "r70_sub_shuffled") ? prev_dC : dC;
+                            double dd = 0.0, dr = 0.0, nr = 0.0;
+                            for (int j = 0; j < R; ++j) { dd += du[j] * du[j]; dr += du[j] * rC[j]; nr += rC[j] * rC[j]; }
+                            align_cos = dr / std::max(1e-12, std::sqrt(dd * nr));
+                            if (dd > 1e-12 && dr > 0.0) { double a = dr / dd; if (a > 2.0) a = 2.0; alpha = static_cast<float>(a); }
+                            else alpha = 0.0f;
+                            ch = (alpha > 0.05f) ? 1 : 0;
+                            prev_dC = dC;
+                        }
+                    }
+                    else if (md == "r70_always_gen") ch = 1;
                     else if (md == "r70_always_a0") ch = 0;   // forced A0 branch (rollback parity control)
                     else if (md.rfind("r70_dose_", 0) == 0) {
                         // ORBIS-JEPA R72: causal-response-aligned closed-form dose. d = z_GEN - z_A0 is the
@@ -1498,6 +1590,7 @@ int main(int argc, char** argv) {
                 prev_zpre_r70 = zpre;
                 std::ostream& os = rout ? static_cast<std::ostream&>(rout) : std::cout;
                 os << "{\"prompt_index\":" << pi << ",\"prompt_tokens\":" << P << ",\"mode\":\"" << md << "\"";
+                os << ",\"basis_rank\":" << basis_rank;
                 os << ",\"tokens\":["; for (size_t i = 0; i < tokens.size(); ++i) os << (i ? "," : "") << tokens[i];
                 os << "],\"chosen\":["; for (size_t i = 0; i < chosen.size(); ++i) os << (i ? "," : "") << chosen[i];
                 os << "],\"tok_a0\":["; for (size_t i = 0; i < tok0.size(); ++i) os << (i ? "," : "") << tok0[i];
