@@ -110,6 +110,7 @@ public:
     bool last_prehead(std::vector<float>& out, std::string& err);
     // ORBIS-NAVIGATE abstain path: compute greedy token from a candidate pre-head vector z (D floats, true domain before FWHT) with the frozen output head.
     bool prehead_argmax(const float* z_host, int* out_tok, std::string& err);
+    bool prehead_logits(const float* z_host, std::vector<float>& out, std::string& err);   // ORBIS-JEPA R74: full frozen-head logits for a host pre-head state
     // ORBIS-JEPA R53: multi-branch causal probe with real state snapshot/rollback (verify-mode checkpoint).
     // probe_begin saves the PLE history/context and the current position; probe_run executes one provisional
     // forward from the SAME committed state (GDN/attention/KV states are not written, only verify buffers);

@@ -1342,7 +1342,7 @@ int main(int argc, char** argv) {
         std::ofstream rout;
         if (!o.navigate_path_out.empty()) { rout.open(o.navigate_path_out, std::ios::trunc); if (!rout) { std::fprintf(stderr, "cannot write %s\n", o.navigate_path_out.c_str()); return 1; } }
         std::vector<float> prev_prompt_zpre;
-        if (md.rfind("r70_", 0) == 0) {
+        if (md.rfind("r70_", 0) == 0 || md.rfind("r74_head_", 0) == 0) {
             // ORBIS-JEPA R70/R71: analytic non-trained generator (R67 causal-graph damping on the extra pass,
             // supplied via --intervene TAG:LAYER:dampP:0:1) + PREDICT -> ENERGY -> NAVIGATE with A0 fallback
             // and snapshot/rollback commit. Branch 0 = A0 stock (latent inactive); branch 1 = generator.
@@ -1361,6 +1361,7 @@ int main(int argc, char** argv) {
                 return (static_cast<float>(x) / 4294967296.0f) * 2.0f - 1.0f;
             };
             const bool sub_mode = (md.rfind("r70_sub_", 0) == 0);
+            const bool head_mode = (md.rfind("r74_head_", 0) == 0);   // ORBIS-JEPA R74: frozen-head projected latent energy
             int basis_rank = 0;
             std::vector<float> prev_zpre_r70;
             for (size_t pi = 0; pi < plist.size(); ++pi) {
@@ -1435,6 +1436,7 @@ int main(int argc, char** argv) {
                     basis_rank = static_cast<int>(basis.size());
                 }
                 std::vector<double> prev_dC;
+                std::vector<double> prev_dH;
                 std::vector<int> tokens; tokens.push_back(cur);
                 std::vector<int> chosen, tok0, tok1;
                 std::vector<double> e0v, e1v, c0v, c1v, align_v;
@@ -1460,18 +1462,19 @@ int main(int argc, char** argv) {
                     if (!mtp.prehead_to_host(mtp.last_n() - 1, zmtp, err)) { std::fprintf(stderr, "r70 mtp prehead: %s\n", err.c_str()); return 1; }
                     std::vector<float> goal(zpre.size());
                     if (md == "r70_min_energy" || md == "r70_always_gen" || md == "r70_always_a0" || md == "r70_offzero" ||
-                        md == "r70_dose_avg" || md == "r70_dose_shuffled" || md == "r70_sub_avg" || md == "r70_sub_shuffled") {
+                        md == "r70_dose_avg" || md == "r70_dose_shuffled" || md == "r70_sub_avg" || md == "r70_sub_shuffled" ||
+                        md == "r74_head_avg" || md == "r74_head_shuffled") {
                         for (size_t i = 0; i < goal.size(); ++i) goal[i] = 0.5f * (zmtp[i] + zpre[i]);
-                    } else if (md == "r70_persistence" || md == "r70_dose_persistence" || md == "r70_sub_persistence") {
+                    } else if (md == "r70_persistence" || md == "r70_dose_persistence" || md == "r70_sub_persistence" || md == "r74_head_persistence") {
                         goal = zpre;
-                    } else if (md == "r70_extrapolation" || md == "r70_dose_extrapolation" || md == "r70_sub_extrapolation") {
+                    } else if (md == "r70_extrapolation" || md == "r70_dose_extrapolation" || md == "r70_sub_extrapolation" || md == "r74_head_extrapolation") {
                         for (size_t i = 0; i < goal.size(); ++i) goal[i] = 2.0f * zpre[i] - zprev[i];
                     } else if (md == "r70_wrongctx") {
                         const std::vector<float>& cw = prev_zpre_r70.empty() ? zpre : prev_zpre_r70;
                         for (size_t i = 0; i < goal.size(); ++i) goal[i] = 0.5f * (zmtp[i] + cw[i]);
-                    } else if (md == "r70_zero" || md == "r70_dose_zero" || md == "r70_sub_zero") {
+                    } else if (md == "r70_zero" || md == "r70_dose_zero" || md == "r70_sub_zero" || md == "r74_head_zero") {
                         for (size_t i = 0; i < goal.size(); ++i) goal[i] = 0.0f;
-                    } else if (md == "r70_random" || md == "r70_dose_random" || md == "r70_sub_random") {
+                    } else if (md == "r70_random" || md == "r70_dose_random" || md == "r70_sub_random" || md == "r74_head_random") {
                         double nrm = 0.0;
                         for (float v : zpre) nrm += static_cast<double>(v) * v;
                         nrm = std::sqrt(nrm);
@@ -1541,6 +1544,44 @@ int main(int argc, char** argv) {
                             ch = (alpha > 0.05f) ? 1 : 0;
                             prev_dC = dC;
                         }
+                    }
+                    else if (head_mode) {
+                        // ORBIS-JEPA R74: frozen-head projected latent energy. l(z) = centered logits W z;
+                        //   E_H(z) = ||l(z)-l(g)|| / ||l(g)||,  alpha_H = clip((dH.rH)/||dH||^2, 0, 2).
+                        std::vector<float> l0, l1, lg;
+                        if (!eng.prehead_logits(z0.data(), l0, err) || !eng.prehead_logits(z1.data(), l1, err) ||
+                            !eng.prehead_logits(goal.data(), lg, err)) {
+                            std::fprintf(stderr, "r74 head logits: %s\n", err.c_str()); return 1;
+                        }
+                        const size_t V = l0.size();
+                        double m0 = 0.0, m1 = 0.0, mg = 0.0;
+                        for (size_t i = 0; i < V; ++i) { m0 += l0[i]; m1 += l1[i]; mg += lg[i]; }
+                        m0 /= static_cast<double>(V); m1 /= static_cast<double>(V); mg /= static_cast<double>(V);
+                        double e0s = 0.0, e1s = 0.0, gs = 0.0;
+                        std::vector<double> dH(V, 0.0), rH(V, 0.0);
+                        for (size_t i = 0; i < V; ++i) {
+                            const double a0 = static_cast<double>(l0[i]) - m0;
+                            const double a1 = static_cast<double>(l1[i]) - m1;
+                            const double ag = static_cast<double>(lg[i]) - mg;
+                            const double r0 = a0 - ag, r1 = a1 - ag;
+                            e0s += r0 * r0; e1s += r1 * r1; gs += ag * ag;
+                            dH[i] = a1 - a0;
+                            rH[i] = ag - a0;
+                        }
+                        const double normg = std::sqrt(std::max(1e-24, gs));
+                        e0 = std::sqrt(e0s) / normg; e1 = std::sqrt(e1s) / normg;
+                        if (prev_dH.size() != V) prev_dH.assign(V, 0.0);
+                        const bool use_prev = (md == "r74_head_shuffled");
+                        double dd = 0.0, dr = 0.0, nr = 0.0;
+                        for (size_t i = 0; i < V; ++i) {
+                            const double dv = use_prev ? prev_dH[i] : dH[i];
+                            dd += dv * dv; dr += dv * rH[i]; nr += rH[i] * rH[i];
+                        }
+                        align_cos = dr / std::max(1e-12, std::sqrt(dd * nr));
+                        if (dd > 1e-12 && dr > 0.0) { double a = dr / dd; if (a > 2.0) a = 2.0; alpha = static_cast<float>(a); }
+                        else alpha = 0.0f;
+                        ch = (alpha > 0.05f) ? 1 : 0;
+                        prev_dH = dH;
                     }
                     else if (md == "r70_always_gen") ch = 1;
                     else if (md == "r70_always_a0") ch = 0;   // forced A0 branch (rollback parity control)

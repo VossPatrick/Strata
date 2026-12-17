@@ -1102,6 +1102,18 @@ bool Q4Engine::last_prehead(std::vector<float>& out, std::string& err) {
     out.resize(static_cast<size_t>(m_->cfg.D));
     return cu_ok(cudaMemcpy(out.data(), p_->d_prehead_raw, out.size() * sizeof(float), cudaMemcpyDeviceToHost), "prehead raw D2H", err);
 }
+bool Q4Engine::prehead_logits(const float* z_host, std::vector<float>& out, std::string& err) {
+    if (!p_ || !m_ || !p_->d_prehead_goal || !z_host) { err = "prehead_logits: bad args"; return false; }
+    Impl& I = *p_;
+    const int D = m_->cfg.D, V = m_->cfg.V;
+    if (!cu_ok(cudaMemcpyAsync(I.d_prehead_goal, z_host, static_cast<size_t>(D) * sizeof(float), cudaMemcpyHostToDevice, I.s), "prehead logits H2D", err)) return false;
+    L::fwht128(I.d_prehead_goal, I.xlast, 1, D, I.s);
+    gemv_dense(m_->head, I.xlast, 1, I.lg, V, I.s);
+    if (!cu_ok(cudaStreamSynchronize(I.s), "prehead logits sync", err)) return false;
+    out.resize(static_cast<size_t>(V));
+    return cu_ok(cudaMemcpy(out.data(), I.lg, out.size() * sizeof(float), cudaMemcpyDeviceToHost), "prehead logits D2H", err);
+}
+
 bool Q4Engine::prehead_argmax(const float* z_host, int* out_tok, std::string& err) {
     if (!p_ || !m_ || !p_->d_prehead_goal || !out_tok || !z_host) { err = "prehead_argmax: bad args"; return false; }
     Impl& I = *p_;
