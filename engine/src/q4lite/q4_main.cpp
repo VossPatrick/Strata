@@ -1384,6 +1384,7 @@ int main(int argc, char** argv) {
                 std::vector<int> chosen, tok0, tok1;
                 std::vector<double> e0v, e1v, c0v, c1v;
                 int prev = cur;
+                std::vector<float> zprev = zpre;
                 for (int step = 1; step < NG; ++step) {
                     if (tokens.back() == 248046 || tokens.back() == 248044) break;
                     std::vector<float> zmtp;
@@ -1391,8 +1392,10 @@ int main(int argc, char** argv) {
                     std::vector<float> goal(zpre.size());
                     if (md == "r70_min_energy" || md == "r70_always_gen" || md == "r70_always_a0" || md == "r70_offzero") {
                         for (size_t i = 0; i < goal.size(); ++i) goal[i] = 0.5f * (zmtp[i] + zpre[i]);
-                    } else if (md == "r70_persistence" || md == "r70_extrapolation") {
+                    } else if (md == "r70_persistence") {
                         goal = zpre;
+                    } else if (md == "r70_extrapolation") {
+                        for (size_t i = 0; i < goal.size(); ++i) goal[i] = 2.0f * zpre[i] - zprev[i];
                     } else if (md == "r70_wrongctx") {
                         const std::vector<float>& cw = prev_zpre_r70.empty() ? zpre : prev_zpre_r70;
                         for (size_t i = 0; i < goal.size(); ++i) goal[i] = 0.5f * (zmtp[i] + cw[i]);
@@ -1441,7 +1444,7 @@ int main(int argc, char** argv) {
                     if (!eng.probe_commit(1, err)) { std::fprintf(stderr, "r70 probe commit: %s\n", err.c_str()); return 1; }
                     chosen.push_back(ch); tok0.push_back(t0); tok1.push_back(t1);
                     e0v.push_back(e0); e1v.push_back(e1); c0v.push_back(c0); c1v.push_back(c1);
-                    prev = tc; zpre = zc; tokens.push_back(tc);
+                    prev = tc; zprev = zpre; zpre = zc; tokens.push_back(tc);
                     if (tc == 248046 || tc == 248044) break;
                     if (!mtp.step(eng.streams_dev(), &tc, 1, P + step - 1, nullptr, err)) { std::fprintf(stderr, "r70 mtp step: %s\n", err.c_str()); return 1; }
                 }
