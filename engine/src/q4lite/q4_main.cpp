@@ -1342,7 +1342,7 @@ int main(int argc, char** argv) {
         std::ofstream rout;
         if (!o.navigate_path_out.empty()) { rout.open(o.navigate_path_out, std::ios::trunc); if (!rout) { std::fprintf(stderr, "cannot write %s\n", o.navigate_path_out.c_str()); return 1; } }
         std::vector<float> prev_prompt_zpre;
-        if (md.rfind("r70_", 0) == 0 || md.rfind("r74_head_", 0) == 0) {
+        if (md.rfind("r70_", 0) == 0 || md.rfind("r74_head_", 0) == 0 || md.rfind("r75_proj_", 0) == 0) {
             // ORBIS-JEPA R70/R71: analytic non-trained generator (R67 causal-graph damping on the extra pass,
             // supplied via --intervene TAG:LAYER:dampP:0:1) + PREDICT -> ENERGY -> NAVIGATE with A0 fallback
             // and snapshot/rollback commit. Branch 0 = A0 stock (latent inactive); branch 1 = generator.
