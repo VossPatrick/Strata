@@ -63,6 +63,11 @@ __global__ void k_intervene(float* y, int N, int W, int mode, unsigned int seed)
         for (int i = static_cast<int>(threadIdx.x); i < W; i += static_cast<int>(blockDim.x)) r[i] = 0.5f * r[i];
         return;
     }
+    if (mode >= 100) {   // ORBIS-JEPA R70: damp<P> = multiply by (1 - P/100), P in 1..99
+        const float f = 1.0f - static_cast<float>(mode - 100) * 0.01f;
+        for (int i = static_cast<int>(threadIdx.x); i < W; i += static_cast<int>(blockDim.x)) r[i] *= f;
+        return;
+    }
     if (mode == 2) {
         float s = 0.0f;
         for (int i = static_cast<int>(threadIdx.x); i < W; i += static_cast<int>(blockDim.x)) { float v = r[i]; s += v * v; }

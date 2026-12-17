@@ -738,6 +738,11 @@ int main(int argc, char** argv) {
             else if (!std::strcmp(mode, "rand")) md = 2;
             else if (!std::strcmp(mode, "sign")) md = 3;
             else if (!std::strcmp(mode, "half")) md = 4;
+            else if (!std::strncmp(mode, "damp", 4)) {
+                const int pct = std::atoi(mode + 4);
+                if (pct < 1 || pct > 99) { std::fprintf(stderr, "--intervene: bad damp percent '%s'\n", mode); return 2; }
+                md = 100 + pct;
+            }
             else { std::fprintf(stderr, "--intervene: unknown mode '%s'\n", mode); return 2; }
             if (il < 0 || il >= 40) { std::fprintf(stderr, "--intervene: layer out of range\n"); return 2; }
             const int k = eo.inter_n++;
@@ -1337,6 +1342,125 @@ int main(int argc, char** argv) {
         std::ofstream rout;
         if (!o.navigate_path_out.empty()) { rout.open(o.navigate_path_out, std::ios::trunc); if (!rout) { std::fprintf(stderr, "cannot write %s\n", o.navigate_path_out.c_str()); return 1; } }
         std::vector<float> prev_prompt_zpre;
+        if (md.rfind("r70_", 0) == 0) {
+            // ORBIS-JEPA R70/R71: analytic non-trained generator (R67 causal-graph damping on the extra pass,
+            // supplied via --intervene TAG:LAYER:dampP:0:1) + PREDICT -> ENERGY -> NAVIGATE with A0 fallback
+            // and snapshot/rollback commit. Branch 0 = A0 stock (latent inactive); branch 1 = generator.
+            auto r70_metrics = [](const std::vector<float>& z, const std::vector<float>& g, double& e, double& cs) {
+                double dif = 0.0, ng = 0.0, na = 0.0, dot = 0.0;
+                for (size_t i = 0; i < g.size(); ++i) {
+                    const double d = static_cast<double>(z[i]) - static_cast<double>(g[i]);
+                    dif += d * d; ng += static_cast<double>(g[i]) * g[i];
+                    na += static_cast<double>(z[i]) * z[i]; dot += static_cast<double>(z[i]) * g[i];
+                }
+                cs = dot / std::max(1e-12, std::sqrt(na * ng));
+                e = (ng > 1e-24) ? std::sqrt(dif) / std::sqrt(ng) : std::sqrt(na);
+            };
+            auto r70_hash = [](unsigned int x) {
+                x ^= x >> 16; x *= 0x7feb352dU; x ^= x >> 15; x *= 0x846ca68bU; x ^= x >> 16;
+                return (static_cast<float>(x) / 4294967296.0f) * 2.0f - 1.0f;
+            };
+            std::vector<float> prev_zpre_r70;
+            for (size_t pi = 0; pi < plist.size(); ++pi) {
+                const std::vector<int>& prompt = plist[pi];
+                const int P = static_cast<int>(prompt.size());
+                if (P < 1) continue;
+                eng.reset(); mtp.reset(); eng.clear_prehead_goal();
+                eng.set_latent_active(false);   // A0 stock prefill (unchanged from A0)
+                int cur = -1; int done = 0;
+                while (done < P) {
+                    const int n = std::min(eo.max_tokens, P - done);
+                    const bool last = (done + n == P);
+                    if (!eng.forward(prompt.data() + done, n, last ? 1 : 0, nullptr, err, last ? &cur : nullptr)) { std::fprintf(stderr, "r70 prefill: %s\n", err.c_str()); return 1; }
+                    std::vector<int> nt(n);
+                    for (int i = 0; i + 1 < n; ++i) nt[i] = prompt[done + i + 1];
+                    nt[n - 1] = last ? cur : prompt[done + n];
+                    if (!mtp.step(eng.streams_dev(), nt.data(), n, done, nullptr, err)) { std::fprintf(stderr, "r70 mtp prefill: %s\n", err.c_str()); return 1; }
+                    done += n;
+                }
+                std::vector<float> zpre;
+                if (!eng.last_prehead(zpre, err)) { std::fprintf(stderr, "r70 prehead pre: %s\n", err.c_str()); return 1; }
+                std::vector<int> tokens; tokens.push_back(cur);
+                std::vector<int> chosen, tok0, tok1;
+                std::vector<double> e0v, e1v, c0v, c1v;
+                int prev = cur;
+                for (int step = 1; step < NG; ++step) {
+                    if (tokens.back() == 248046 || tokens.back() == 248044) break;
+                    std::vector<float> zmtp;
+                    if (!mtp.prehead_to_host(mtp.last_n() - 1, zmtp, err)) { std::fprintf(stderr, "r70 mtp prehead: %s\n", err.c_str()); return 1; }
+                    std::vector<float> goal(zpre.size());
+                    if (md == "r70_min_energy" || md == "r70_always_gen" || md == "r70_always_a0" || md == "r70_offzero") {
+                        for (size_t i = 0; i < goal.size(); ++i) goal[i] = 0.5f * (zmtp[i] + zpre[i]);
+                    } else if (md == "r70_persistence" || md == "r70_extrapolation") {
+                        goal = zpre;
+                    } else if (md == "r70_wrongctx") {
+                        const std::vector<float>& cw = prev_zpre_r70.empty() ? zpre : prev_zpre_r70;
+                        for (size_t i = 0; i < goal.size(); ++i) goal[i] = 0.5f * (zmtp[i] + cw[i]);
+                    } else if (md == "r70_zero") {
+                        for (size_t i = 0; i < goal.size(); ++i) goal[i] = 0.0f;
+                    } else if (md == "r70_random") {
+                        double nrm = 0.0;
+                        for (float v : zpre) nrm += static_cast<double>(v) * v;
+                        nrm = std::sqrt(nrm);
+                        const unsigned int s0 = 0x9e3779b9U ^ (static_cast<unsigned int>(pi * 100003 + step) * 0x85ebca6bU);
+                        double acc = 0.0;
+                        for (size_t i = 0; i < goal.size(); ++i) {
+                            const unsigned int b = s0 ^ (static_cast<unsigned int>(i) * 0x9e3779b9U);
+                            const float a = r70_hash(b) + r70_hash(b ^ 0x5bd1e995U) + r70_hash(b ^ 0x27d4eb2fU);
+                            goal[i] = a; acc += static_cast<double>(a) * a;
+                        }
+                        const double sc = nrm / std::max(1e-12, std::sqrt(acc));
+                        for (size_t i = 0; i < goal.size(); ++i) goal[i] = static_cast<float>(goal[i] * sc);
+                    } else {
+                        for (size_t i = 0; i < goal.size(); ++i) goal[i] = 0.5f * (zmtp[i] + zpre[i]);
+                    }
+                    int t0 = -1, t1 = -1;
+                    std::vector<float> z0, z1;
+                    if (!eng.probe_begin(err)) { std::fprintf(stderr, "r70 probe begin: %s\n", err.c_str()); return 1; }
+                    eng.set_latent_active(false);
+                    if (!eng.probe_run(&prev, 1, &t0, err)) { std::fprintf(stderr, "r70 probe A0: %s\n", err.c_str()); return 1; }
+                    if (!eng.last_prehead(z0, err)) { std::fprintf(stderr, "r70 prehead A0: %s\n", err.c_str()); return 1; }
+                    eng.set_latent_active(true);
+                    if (!eng.probe_run(&prev, 1, &t1, err)) { std::fprintf(stderr, "r70 probe GEN: %s\n", err.c_str()); return 1; }
+                    if (!eng.last_prehead(z1, err)) { std::fprintf(stderr, "r70 prehead GEN: %s\n", err.c_str()); return 1; }
+                    double e0 = 0.0, e1 = 0.0, c0 = 0.0, c1 = 0.0;
+                    r70_metrics(z0, goal, e0, c0); r70_metrics(z1, goal, e1, c1);
+                    int ch = 0;
+                    if (md == "r70_always_gen") ch = 1;
+                    else ch = (e1 < e0 - 1e-12) ? 1 : 0;   // min energy, tie -> A0 fallback
+                    int tc = -1;
+                    std::vector<float> zc;
+                    if (ch == 1) {
+                        eng.set_latent_active(true);
+                        if (!eng.probe_run(&prev, 1, &tc, err)) { std::fprintf(stderr, "r70 probe chosen GEN: %s\n", err.c_str()); return 1; }
+                    } else {
+                        eng.set_latent_active(false);
+                        if (!eng.probe_run(&prev, 1, &tc, err)) { std::fprintf(stderr, "r70 probe chosen A0: %s\n", err.c_str()); return 1; }
+                    }
+                    if (!eng.last_prehead(zc, err)) { std::fprintf(stderr, "r70 prehead chosen: %s\n", err.c_str()); return 1; }
+                    if (!eng.probe_commit(1, err)) { std::fprintf(stderr, "r70 probe commit: %s\n", err.c_str()); return 1; }
+                    chosen.push_back(ch); tok0.push_back(t0); tok1.push_back(t1);
+                    e0v.push_back(e0); e1v.push_back(e1); c0v.push_back(c0); c1v.push_back(c1);
+                    prev = tc; zpre = zc; tokens.push_back(tc);
+                    if (tc == 248046 || tc == 248044) break;
+                    if (!mtp.step(eng.streams_dev(), &tc, 1, P + step - 1, nullptr, err)) { std::fprintf(stderr, "r70 mtp step: %s\n", err.c_str()); return 1; }
+                }
+                prev_zpre_r70 = zpre;
+                std::ostream& os = rout ? static_cast<std::ostream&>(rout) : std::cout;
+                os << "{\"prompt_index\":" << pi << ",\"prompt_tokens\":" << P << ",\"mode\":\"" << md << "\"";
+                os << ",\"tokens\":["; for (size_t i = 0; i < tokens.size(); ++i) os << (i ? "," : "") << tokens[i];
+                os << "],\"chosen\":["; for (size_t i = 0; i < chosen.size(); ++i) os << (i ? "," : "") << chosen[i];
+                os << "],\"tok_a0\":["; for (size_t i = 0; i < tok0.size(); ++i) os << (i ? "," : "") << tok0[i];
+                os << "],\"tok_gen\":["; for (size_t i = 0; i < tok0.size() && i < tok1.size(); ++i) os << (i ? "," : "") << tok1[i];
+                os << "],\"energies_a0\":["; for (size_t i = 0; i < e0v.size(); ++i) os << (i ? "," : "") << e0v[i];
+                os << "],\"energies_gen\":["; for (size_t i = 0; i < e1v.size(); ++i) os << (i ? "," : "") << e1v[i];
+                os << "],\"cosines_a0\":["; for (size_t i = 0; i < c0v.size(); ++i) os << (i ? "," : "") << c0v[i];
+                os << "],\"cosines_gen\":["; for (size_t i = 0; i < c1v.size(); ++i) os << (i ? "," : "") << c1v[i];
+                os << "]}\n";
+                os.flush();
+            }
+            return 0;
+        }
         for (size_t pi = 0; pi < plist.size(); ++pi) {
             const std::vector<int>& prompt = plist[pi];
             const int P = static_cast<int>(prompt.size());
