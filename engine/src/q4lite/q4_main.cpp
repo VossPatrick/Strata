@@ -76,6 +76,7 @@ int navigate_gen = 32;
 float navigate_lambda = 0.5f;
 float navigate_energy_min = -1e30f, navigate_energy_max = 1e30f;   // apply candidate correction only if energy in [min,max]; else abstain/raw A0 token
 std::string navigate_path_file, navigate_path_out, navigate_path_mode = "min_energy";   // ORBIS-JEPA R53: multi-branch latent-core probe with snapshot/rollback
+bool navigate_pass1 = false;   // ORBIS-JEPA R77: run navigate branches with latent-core pass 1 active (pass-1 snapshot/rollback)
 float navigate_path_alpha_low = 0.25f, navigate_path_alpha_high = 1.0f;
 std::string guarded_file, guarded_out, guarded_mode = "higher";   // ORBIS-JEPA R57: fulfilled multi-token snapshot/restore guarded early-prefix mode
 int guarded_gen = 512, guarded_prefix = 256;
@@ -204,6 +205,7 @@ bool parse_args(int argc, char** argv, Opts& o) {
         if (a == "--navigate-path-file") { o.navigate_path_file = next(); continue; }
         if (a == "--navigate-path-out") { o.navigate_path_out = next(); continue; }
         if (a == "--navigate-path-mode") { o.navigate_path_mode = next(); continue; }
+        if (a == "--navigate-pass1") { o.navigate_pass1 = true; continue; }
         if (a == "--navigate-path-alpha-low") { o.navigate_path_alpha_low = static_cast<float>(std::atof(next())); continue; }
         if (a == "--navigate-path-alpha-high") { o.navigate_path_alpha_high = static_cast<float>(std::atof(next())); continue; }
         if (a == "--guarded-file") { o.guarded_file = next(); continue; }
@@ -1333,6 +1335,7 @@ int main(int argc, char** argv) {
         const int NG = std::max(1, o.navigate_gen);
         const float alo = o.navigate_path_alpha_low, ahi = o.navigate_path_alpha_high;
         const std::string& md = o.navigate_path_mode;
+        const bool nav_p1 = o.navigate_pass1;   // R77: keep pass-1 latent-core active in navigate branches
         const bool wrongctx = (md == "wrongctx_min_energy" || md == "wrongctx");
         std::vector<std::vector<int>> plist;
         std::ifstream pf(o.navigate_path_file);
@@ -1370,9 +1373,9 @@ int main(int argc, char** argv) {
                 const int P = static_cast<int>(prompt.size());
                 if (P < 1) continue;
                 eng.reset(); mtp.reset(); eng.clear_prehead_goal();
-                // R71: both branches are single-pass stock (pass-0 state slots only), so the
-                // prompt is prefilled stock (exact A0 prefill); the generator acts on pass 0.
-                eng.set_latent_active(false);
+                // R71: pass-0 mode prefills stock (exact A0 prefill); R77 --navigate-pass1
+                // prefills with the latent-core extra pass so the pass-1 mixer slots are valid.
+                eng.set_latent_active(nav_p1);
                 eng.set_intervene_active(false);
                 int cur = -1; int done = 0;
                 while (done < P) {
@@ -1399,7 +1402,7 @@ int main(int argc, char** argv) {
                     if (!eng.snapshot_state(snap, err)) { std::fprintf(stderr, "r70 basis snapshot: %s\n", err.c_str()); return 1; }
                     auto basis_probe = [&](unsigned int mask, std::vector<float>& z) -> bool {
                         if (!eng.restore_state(snap, err)) return false;
-                        eng.set_latent_active(false);
+                        eng.set_latent_active(nav_p1);
                         eng.set_intervene_active(mask != 0);
                         eng.set_intervene_mask(mask);
                         eng.set_intervene_scale(1.0f);
@@ -1509,11 +1512,12 @@ int main(int argc, char** argv) {
                     int t0 = -1, t1 = -1;
                     std::vector<float> z0, z1;
                     if (!eng.probe_begin(err)) { std::fprintf(stderr, "r70 probe begin: %s\n", err.c_str()); return 1; }
-                    eng.set_latent_active(false);
-                    eng.set_intervene_active(false);   // branch 0: A0 stock (no intervention)
+                    eng.set_latent_active(nav_p1);
+                    eng.set_intervene_active(false);   // branch 0: stock pass-0 (or pass-1 no-generator when --navigate-pass1)
                     if (!eng.probe_run(&prev, 1, &t0, err)) { std::fprintf(stderr, "r70 probe A0: %s\n", err.c_str()); return 1; }
                     if (!eng.last_prehead(z0, err)) { std::fprintf(stderr, "r70 prehead A0: %s\n", err.c_str()); return 1; }
-                    eng.set_intervene_active(true);    // branch 1: GEN = stock pass-0 with R67 damping
+                    eng.set_latent_active(nav_p1);
+                    eng.set_intervene_active(true);    // branch 1: GEN = pass-0 (or pass-1) with R67 damping
                     if (!eng.probe_run(&prev, 1, &t1, err)) { std::fprintf(stderr, "r70 probe GEN: %s\n", err.c_str()); return 1; }
                     if (!eng.last_prehead(z1, err)) { std::fprintf(stderr, "r70 prehead GEN: %s\n", err.c_str()); return 1; }
                     double e0 = 0.0, e1 = 0.0, c0 = 0.0, c1 = 0.0;
@@ -1706,7 +1710,7 @@ int main(int argc, char** argv) {
                     int tc = -1;
                     std::vector<float> zc;
                     if (ch == 1) {
-                        eng.set_latent_active(false);
+                        eng.set_latent_active(nav_p1);
                         eng.set_intervene_active(true);
                         if (proj_mode) {
                             eng.set_intervene_scale(1.0f);
@@ -1716,7 +1720,7 @@ int main(int argc, char** argv) {
                         if (proj_mode) { for (int k = 0; k < eo.inter_n; ++k) eng.set_intervene_entry_scale(k, 1.0f); }
                         eng.set_intervene_scale(1.0f);
                     } else {
-                        eng.set_latent_active(false);
+                        eng.set_latent_active(nav_p1);
                         eng.set_intervene_active(false);
                         if (!eng.probe_run(&prev, 1, &tc, err)) { std::fprintf(stderr, "r70 probe chosen A0: %s\n", err.c_str()); return 1; }
                     }
