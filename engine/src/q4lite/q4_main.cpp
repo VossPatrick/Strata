@@ -1631,44 +1631,50 @@ int main(int argc, char** argv) {
                             } else if (md == "r75_proj_shuffled") {
                                 std::fill(rC.begin(), rC.end(), 0.0);
                             }
-                            // Normal equations (C^T C + ridge) w = C^T rC; C[j][k] = site_coords[k][j].
-                            std::vector<std::vector<double>> M(K, std::vector<double>(K + 1, 0.0));
+                            // R75 repair: solve the box-constrained ridge objective by cyclic
+                            // coordinate descent, not clipping an unconstrained coupled solution.
+                            std::vector<double> w(K, 0.0), residual = rC;
                             double trace = 0.0;
-                            for (int k1 = 0; k1 < K; ++k1) {
-                                for (int k2 = 0; k2 < K; ++k2) {
-                                    double s = 0.0;
-                                    for (int j = 0; j < R; ++j) s += site_coords[k1][j] * site_coords[k2][j];
-                                    M[k1][k2] = s;
+                            bool valid = (K == eo.inter_n);
+                            for (int k = 0; k < K; ++k)
+                                for (int j = 0; j < R; ++j) {
+                                    const double v = site_coords[k][j];
+                                    valid = valid && std::isfinite(v);
+                                    trace += v*v;
                                 }
-                                double b = 0.0;
-                                for (int j = 0; j < R; ++j) b += site_coords[k1][j] * rC[j];
-                                M[k1][K] = b;
-                                trace += M[k1][k1];
-                            }
+                            for (double v : residual) valid = valid && std::isfinite(v);
+                            valid = valid && std::isfinite(trace);
                             const double ridge = 1e-10 * std::max(1.0, trace);
-                            for (int k = 0; k < K; ++k) M[k][k] += ridge;
-                            std::vector<double> w(K, 0.0);
-                            bool sing = false;
-                            for (int c = 0; c < K; ++c) {
-                                int piv = c;
-                                for (int r = c + 1; r < K; ++r) if (std::fabs(M[r][c]) > std::fabs(M[piv][c])) piv = r;
-                                if (std::fabs(M[piv][c]) < 1e-18) { sing = true; break; }
-                                std::swap(M[c], M[piv]);
-                                const double inv = 1.0 / M[c][c];
-                                for (int cc = c; cc <= K; ++cc) M[c][cc] *= inv;
-                                for (int r = 0; r < K; ++r) if (r != c) {
-                                    const double f = M[r][c];
-                                    for (int cc = c; cc <= K; ++cc) M[r][cc] -= f * M[c][cc];
+                            bool converged = false;
+                            if (valid) for (int sweep = 0; sweep < 512; ++sweep) {
+                                for (int k = 0; k < K; ++k) {
+                                    double diag = ridge, grad = -ridge*w[k];
+                                    for (int j = 0; j < R; ++j) {
+                                        const double v = site_coords[k][j];
+                                        diag += v*v; grad += v*residual[j];
+                                    }
+                                    const double next = std::max(-2.0, std::min(2.0, w[k]+grad/diag));
+                                    const double delta = next-w[k];
+                                    for (int j = 0; j < R; ++j) residual[j] -= site_coords[k][j]*delta;
+                                    w[k] = next;
                                 }
+                                double violation = 0.0;
+                                for (int k = 0; k < K; ++k) {
+                                    double diag = ridge, grad = -ridge*w[k];
+                                    for (int j = 0; j < R; ++j) {
+                                        const double v = site_coords[k][j];
+                                        diag += v*v; grad += v*residual[j];
+                                    }
+                                    const double projected = std::max(-2.0, std::min(2.0, w[k]+grad/diag));
+                                    violation = std::max(violation, std::fabs(projected-w[k]));
+                                }
+                                if (violation <= 1e-7) { converged = true; break; }
                             }
-                            if (!sing) for (int k = 0; k < K; ++k) w[k] = M[k][K];
-                            wuse.assign(eo.inter_n, 1.0f);
+                            wuse.assign(eo.inter_n, 0.0f);
                             double maxabs = 0.0;
-                            for (int k = 0; k < K && k < eo.inter_n; ++k) {
-                                double wk = w[k];
-                                if (wk > 2.0) wk = 2.0; else if (wk < -2.0) wk = -2.0;
-                                wuse[k] = static_cast<float>(wk);
-                                if (std::fabs(wk) > maxabs) maxabs = std::fabs(wk);
+                            if (valid && converged) for (int k = 0; k < K; ++k) {
+                                wuse[k] = static_cast<float>(w[k]);
+                                maxabs = std::max(maxabs, std::fabs(w[k]));
                             }
                             alpha = static_cast<float>(maxabs);
                             ch = (alpha > 0.05f) ? 1 : 0;
@@ -1724,6 +1730,13 @@ int main(int argc, char** argv) {
                                 s2 += dot * dot;
                             }
                             e1 = std::sqrt(s2) / proj_normg;
+                        }
+                        // Verify the actual nonlinear candidate before committing it.
+                        if (ch == 1 && (!std::isfinite(e0) || !std::isfinite(e1) || !(e1 < e0 - 1e-12))) {
+                            eng.set_intervene_active(false);
+                            if (!eng.probe_run(&prev, 1, &tc, err)) { std::fprintf(stderr, "r75 rollback A0: %s\n", err.c_str()); return 1; }
+                            if (!eng.last_prehead(zc, err)) { std::fprintf(stderr, "r75 rollback prehead: %s\n", err.c_str()); return 1; }
+                            ch = 0; alpha = 0.0f; e1 = e0;
                         }
                         align_cos = (e0 - e1) / std::max(1e-12, e0);   // relative subspace energy reduction (positive = improvement)
                         if (!rC_cur.empty()) prev_rC = rC_cur;
